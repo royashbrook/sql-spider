@@ -31,12 +31,14 @@ echo "# STEP 0 - COLD START: you have NOTHING but a table name."
 echo "############################################################"
 echo "# You want to map Sales.SalesOrderHeader. You don't have its DDL yet -- so the very first"
 echo "# thing the tool does is emit the read-only queries to GO GET it (its own definition, its"
-echo "# schema, and everything that references it)."
+echo "# schema, its foreign keys, and the names of everything that references it)."
 echo
 run seed salesorderheader "$out/step0-stage"
 echo
 echo "#   >>> RUN-ON-SERVER <<<  you run those .sql files against your database, save the CSVs,"
-echo "#   and 'dotnet run -- absorb' them. The result of doing that = the DDL now in step1-seed/."
+echo "#   and 'dotnet run -- absorb' them. Here that result is the DDL in step1-seed/: the table and its"
+echo "#   own foreign keys. (A real seed also brings back what REFERENCES the table, and the first"
+echo "#   round pulls it; this walk-through leaves that ring out to stay small.)"
 echo "#   (we provide it so you can keep going without a live db.)"
 
 echo
@@ -86,7 +88,7 @@ echo "# At any step, the union of all the .sql you've gathered IS your current f
 echo "#"
 echo "# On the FULL AdventureWorks script a few objects stay genuinely standalone (app-only"
 echo "# ufnGet*StatusText functions, awbuildversion, the bulk-loaded transactionhistoryarchive)"
-echo "# - referenced nowhere, reported with a reason, not an error. See README.md for that part."
+echo "# - referenced nowhere. The audit lists them and still says FAIL; see README.md for that part."
 echo "#"
 echo "# Artifacts left in examples/adventureworks/_demo-out/ (the emitted queries + per-step graphs)."
 echo "############################################################"
