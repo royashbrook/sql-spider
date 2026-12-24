@@ -275,9 +275,17 @@ dotnet run -- viz      <graph.json> [out.html]
   - with `--replace`, a differing definition replaces the file, `absorb` says how many were
     replaced, and the stale condition clears for those names. Unchanged files are not rewritten.
 
-  Its own stand-in table (first line `-- built by sql-spider from the column catalog`) is the
-  one file a real definition replaces without the flag. Pulled foreign keys are appended to the
-  owning table's file as `alter table` lines.
+  **A stand-in table is disposable.** A table `absorb` builds from column rows starts with the
+  line `-- built by sql-spider from the column catalog: a stand-in, not the object's own
+  definition`, and the next two lines of the file say the same as this paragraph. It is the one
+  file a real definition replaces without the flag, and anything added to it by hand is lost
+  when that happens. Only the first line counts, whatever its line ending. To keep an edited
+  version, delete that first line: without it the file is yours and is treated like any other
+  existing definition. Pulled foreign keys are appended to the owning table's file as
+  `alter table` lines.
+
+  `round` exits 2 while anything is stale, even in a round that also stages pulls; it prints
+  both.
 - **viz**: render an extracted `graph.json` to one self-contained interactive HTML file
   (force-directed, draggable, nodes colored by kind, edge relations on hover). See below.
 

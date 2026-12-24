@@ -221,6 +221,13 @@ referencer of the seed, `spider seed <name> stage/` one object) and absorb the b
 `--replace`. No command re-stages every name already in the corpus; say so if the user asks for a
 full refresh. Never pass `--replace` unasked: the files may be edited by hand.
 
+A table built from column rows is a **stand-in** and is disposable: its first line is
+`-- built by sql-spider from the column catalog: a stand-in, not the object's own definition`, a
+real definition for that name replaces the file without `--replace`, and edits to it are lost.
+If the user wants to keep an edited one, they delete that first line; the file is then theirs.
+`round` exits 2 while any definition is stale, even when it also staged pulls: run the staged
+batch as usual, and tell the user which names are stale.
+
 What "closed around the seed" covers: the seed, everything that references it one level out (code
 and tables with a foreign key to it), and everything any of those depend on, all the way down. It
 does not cover code that only touches the seed's neighbours; seed again from a neighbour to widen.
