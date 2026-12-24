@@ -1,0 +1,6 @@
+fk_table,fk_column,pk_table,pk_column
+orders,customer_id,customers,id
+order_items,order_id,orders,id
+order_items,product_id,products,id
+products,supplier_id,suppliers,id
+stock,product_id,products,id

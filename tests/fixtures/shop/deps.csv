@@ -1,0 +1,12 @@
+referencing,referencing_type,referenced
+v_order_totals,VIEW,orders
+v_order_totals,VIEW,order_items
+trg_orders_ins,SQL_TRIGGER,orders
+trg_orders_ins,SQL_TRIGGER,audit_log
+usp_ship_order,SQL_STORED_PROCEDURE,orders
+usp_ship_order,SQL_STORED_PROCEDURE,v_customer_names
+usp_ship_order,SQL_STORED_PROCEDURE,usp_log
+usp_log,SQL_STORED_PROCEDURE,audit_log
+v_customer_names,VIEW,customers
+usp_restock,SQL_STORED_PROCEDURE,products
+usp_restock,SQL_STORED_PROCEDURE,warehouses

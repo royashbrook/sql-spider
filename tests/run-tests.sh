@@ -96,7 +96,7 @@ out=$(RUN extract "$WORK/ab/corpus" 2>&1)
 check "fk round-trip closes the ring" "$out" "OK: single connected component"
 check "fk round-trip leaves no frontier" "$out" "FRONTIER: 0 undefined procs, 0 undefined tables"
 
-echo "== bucket-1 hardening =="
+echo "== absorb and flag hardening =="
 mkdir -p "$WORK/glob/corpus" "$WORK/glob/stage"
 printf 'object_name,object_type,d00\nmyproc,P,create procedure myproc as select 1\n' > "$WORK/glob/stage/defs.csv"
 RUN absorb "$WORK/glob/stage/*.csv" --corpus "$WORK/glob/corpus" >/dev/null 2>&1   # QUOTED glob = literal arg, like windows
@@ -124,6 +124,96 @@ mkdir -p "$WORK/rev"
 printf 'referencing,referenced\nsomeproc,myroot     \n' > "$WORK/rev/refs.csv"
 out=$(RUN reverse "$WORK/rev/refs.csv" "$WORK/rev/out" --roots myroot 2>&1)
 check "right-padded referenced values still match roots" "$out" "1 objects referencing myroot"
+
+echo "== first use: seed one table, round until closed =="
+# the documented first use, command for command: seed -> run the queries -> absorb -> round ->
+# run the staged queries -> absorb -> round ... until round says there is nothing left to pull.
+# fake_db stands in for the database. it answers each emitted query from the catalog files in
+# tests/fixtures/shop, the way the catalog views would, and reads the names out of the query's
+# own in (...) list, so it only ever returns what the query asked for. like the real column
+# catalog, it returns the columns of VIEWS as well as tables.
+#
+# the shop: orders -> customers; order_items -> orders, products; products -> suppliers;
+# a view, a trigger and a proc that reference orders; that proc reads a second view and calls a
+# second proc. NOT part of the closure around orders: stock (a key to products, not to orders),
+# warehouses, usp_restock.
+fake_db() { # fake_db <fixture-dir> <query.sql>   -> csv on stdout
+  local fx="$1" q="$2" names file col
+  names=$(grep " in (" "$q" | head -1 | grep -o "'[^']*'" | tr -d "'" | paste -sd'|' -)
+  if   grep -q "sys.sql_modules" "$q"; then file=modules.csv; col=1
+  elif grep -q "information_schema.columns" "$q"; then file=columns.csv; col=1
+  elif grep -q "sys.sql_expression_dependencies" "$q"; then file=deps.csv; col=3
+  elif grep -q "sys.foreign_keys" "$q"; then
+    file=fks.csv; col=1
+    if grep -q "or tr.name in" "$q"; then col="1,3"; fi
+  else echo "fake_db: unknown query $q" >&2; return 1
+  fi
+  awk -F, -v names="|$names|" -v cols="$col" '
+    NR == 1 { print; next }
+    { n = split(cols, c, ","); for (i = 1; i <= n; i++) if (index(names, "|" $c[i] "|")) { print; next } }
+  ' "$fx/$file"
+}
+answer() { for q in "$1"/*.sql; do fake_db "$ROOT/tests/fixtures/shop" "$q" > "${q%.sql}.csv"; done; }
+
+SHOP="$WORK/shop"; mkdir -p "$SHOP"
+RUN seed Orders "$SHOP/stage" >/dev/null 2>&1
+answer "$SHOP/stage"
+RUN absorb "$SHOP"/stage/*.csv --corpus "$SHOP/corpus" >/dev/null 2>&1
+rounds=0; rc=1; out=""
+while [ $rounds -lt 8 ]; do
+  rounds=$((rounds+1))
+  out=$(RUN round "$SHOP/corpus" 2>&1); rc=$?
+  case "$out" in *"frontier is EMPTY"*) break;; esac
+  answer "$SHOP/corpus/_next"
+  RUN absorb "$SHOP"/corpus/_next/*.csv --corpus "$SHOP/corpus" >/dev/null 2>&1
+done
+defined=$(sed -n '/"defined": \[/,/\]/p' "$SHOP/corpus/frontier.json" 2>/dev/null | grep -o '"[a-z_]*"' | tr -d '"' | grep -v '^defined$' | LC_ALL=C sort | paste -sd' ' -)
+want="audit_log customers order_items orders products suppliers trg_orders_ins usp_log usp_ship_order v_customer_names v_order_totals"
+[ "$defined" = "$want" ] && ok "seed + rounds pull the whole closure around the seed (11 objects)" || fail "seed + rounds pull the whole closure (got: $defined)"
+check "the last round reports closure" "$out" "OK: single connected component"
+[ $rc -eq 0 ] && ok "the last round exits 0" || fail "the last round exits 0 (got $rc after $rounds rounds)"
+graph=$(cat "$SHOP/corpus/graph.json" 2>/dev/null)
+check "a table that points at the seed by foreign key is pulled and linked" "$graph" '"source":"order_items","target":"orders","relation":"fk"'
+check "the seed's own foreign key is pulled" "$graph" '"source":"orders","target":"customers","relation":"fk"'
+check "a referenced view arrives as a view, not a synthesized table" "$graph" '"source_file":"v_customer_names.sql","metadata":{"language":"sql","kind":"view"'
+check "the view keeps what it reads" "$graph" '"source":"v_customer_names","target":"customers","relation":"references"'
+
+echo "== the closure verdict =="
+out=$(RUN extract "$ROOT/examples/adventureworks/step1-seed" "$WORK/aw1.json" "$WORK/aw1f.json" 2>&1); rc=$?
+check "a connected graph with 7 undefined tables is not closed" "$out" "FAIL: closure is NOT complete"
+[ $rc -eq 2 ] && ok "an unclosed frontier exits 2" || fail "an unclosed frontier exits 2 (got $rc)"
+check "frontier.json agrees (closed: false)" "$(cat "$WORK/aw1f.json")" '"closed": false'
+mkdir -p "$WORK/pf"
+printf 'create table dbo.a (id int);\ngo\ncreate procedure dbo.p as select * frm dbo.a a a a;\n' > "$WORK/pf/x.sql"
+printf 'create view dbo.v as select * from dbo.a;\n' > "$WORK/pf/v.sql"
+out=$(RUN extract "$WORK/pf" "$WORK/pf/g.json" "$WORK/pf/f.json" 2>&1); rc=$?
+check "a file that does not parse fails the closure" "$out" "1 files did not parse cleanly"
+[ $rc -eq 2 ] && ok "a parse failure exits 2" || fail "a parse failure exits 2 (got $rc)"
+
+echo "== views are not tables =="
+mkdir -p "$WORK/vw/stage"
+printf 'object_name,object_type,d00\nv_names,VIEW,"create view dbo.v_names as select c.id from dbo.customers c"\n' > "$WORK/vw/stage/1-SeedDef.csv"
+printf 'table_name,column_name,data_type,max_length,is_nullable,ordinal\nv_names,id,int,,NO,1\n' > "$WORK/vw/stage/2-SeedSchema.csv"
+RUN absorb "$WORK"/vw/stage/*.csv --corpus "$WORK/vw/corpus" >/dev/null 2>&1
+check "seeding on a view keeps the view's definition" "$(cat "$WORK/vw/corpus/v_names.sql" 2>/dev/null)" "create view dbo.v_names"
+mkdir -p "$WORK/vf"
+printf 'create procedure dbo.p as select * from dbo.v_maybe;\n' > "$WORK/vf/p.sql"
+RUN extract "$WORK/vf" "$WORK/vf/g.json" "$WORK/vf/f.json" >/dev/null 2>&1
+RUN generate "$WORK/vf/f.json" "$WORK/vf/stage" >/dev/null 2>&1
+check "an undefined name read like a table is also asked for as a module" "$(cat "$WORK"/vf/stage/*-ProcDefs.sql 2>/dev/null)" "o.name in ('v_maybe')"
+
+echo "== seed names and next steps =="
+RUN seed dbo.Orders "$WORK/sn1" >/dev/null 2>&1
+check "seed dbo.Orders looks for orders" "$(cat "$WORK"/sn1/*-SeedDef.sql 2>/dev/null)" "o.name in ('orders')"
+RUN seed '[dbo].[Order Details]' "$WORK/sn2" >/dev/null 2>&1
+check "seed [dbo].[Order Details] looks for order details" "$(cat "$WORK"/sn2/*-SeedDef.sql 2>/dev/null)" "o.name in ('order details')"
+out=$(RUN round "$WORK/vf" 2>&1)
+case "$out" in *"dotnet run -- "*) fail "round's next step is not tied to the source folder";; *) ok "round's next step is not tied to the source folder";; esac
+mkdir -p "$WORK/sqf"
+printf 'CREATE VIEW v AS SELECT * FROM missing_t;\n' > "$WORK/sqf/s.sql"
+out=$(RUN round "$WORK/sqf" --dialect sqlite 2>&1)
+[ -d "$WORK/sqf/_next" ] && fail "round --dialect sqlite stages no SQL Server queries" || ok "round --dialect sqlite stages no SQL Server queries"
+check "and says what to do instead" "$out" "the pull queries are written for SQL Server"
 
 echo
 echo "== results: $PASS passed, $FAIL failed =="

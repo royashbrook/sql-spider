@@ -197,7 +197,16 @@ public static class Engine
         }
         var degreeZero = allIds.Where(id => adj[id].Count == 0).OrderBy(x => x).ToList();
         components = components.OrderByDescending(c => c.Count).ToList();
-        bool closed = components.Count <= 1 && degreeZero.Count == 0;
+        // names the seed's pulls pointed at (its referencers, tables holding a key to it) that the corpus
+        // does not define yet. not parsed references, so listed beside the frontier, not inside it.
+        var pending = Orchestrator.Pending(dir, defined.Keys)
+            .Where(n => !Noise(n) && !frontierProcs.Contains(n) && !frontierTables.Contains(n)).ToList();
+        // closed = nothing left to pull AND everything parsed AND one component with no orphans. a
+        // connected graph that still names undefined objects, or that skipped a file it could not
+        // parse, is not a closure: it only looks like one because the missing part is not drawn yet.
+        int undefinedCount = frontierProcs.Count + frontierTables.Count + pending.Count;
+        bool connected = components.Count <= 1 && degreeZero.Count == 0;
+        bool closed = connected && undefinedCount == 0 && parseFail == 0;
 
         // ---- frontier.json ----
         var frontier = new Dictionary<string, object>
@@ -205,10 +214,12 @@ public static class Engine
             ["defined"] = defined.Keys.OrderBy(x => x).ToList(),
             ["frontier_procs"] = frontierProcs,
             ["frontier_tables"] = frontierTables,
+            ["frontier_pending"] = pending,
             ["stats"] = new Dictionary<string, object>
             {
                 ["nodes"] = jnodes.Count, ["object_nodes"] = nodes.Count, ["edges"] = jlinks.Count, ["object_edges"] = edgeSet.Count,
                 ["defined"] = defined.Count, ["frontier_procs"] = frontierProcs.Count, ["frontier_tables"] = frontierTables.Count,
+                ["frontier_pending"] = pending.Count,
                 ["join_keys"] = joinKeys.Count, ["parse_fail"] = parseFail, ["components"] = components.Count, ["degree_zero"] = degreeZero.Count,
                 ["closed"] = closed
             }
@@ -232,6 +243,8 @@ public static class Engine
         // ---- console report ----
         Console.WriteLine($"corpus: {files.Length} files  ->  nodes:{nodes.Count} edges:{edgeSet.Count} defined:{defined.Count}  (parse-fail after fallback: {parseFail})  [dialect: {dialect}]");
         Console.WriteLine($"FRONTIER: {frontierProcs.Count} undefined procs, {frontierTables.Count} undefined tables (the spider's next pull)");
+        if (pending.Count > 0)
+            Console.WriteLine($"PENDING: {pending.Count} objects the seed's pulls pointed at, not in the corpus yet: {string.Join(", ", pending.Take(20))}{(pending.Count > 20 ? " ..." : "")}");
         Console.WriteLine($"wrote {outPath}");
         Console.WriteLine($"wrote {frontOut}");
         if (graphifyPath != null)
@@ -260,6 +273,10 @@ public static class Engine
             return 0;
         }
         Console.WriteLine("  FAIL: closure is NOT complete.");
+        if (undefinedCount > 0)
+            Console.WriteLine($"    {undefinedCount} referenced objects are still undefined (the frontier above): the graph is not whole until they are pulled.");
+        if (parseFail > 0)
+            Console.WriteLine($"    {parseFail} files did not parse cleanly: whatever they reference is missing from the graph.");
         if (degreeZero.Count > 0)
             Console.WriteLine($"    degree-0 (isolated) nodes: {string.Join(", ", degreeZero.Take(20))}{(degreeZero.Count > 20 ? " ..." : "")}");
         if (components.Count > 1)

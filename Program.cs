@@ -99,33 +99,42 @@ or one reviewable round at a time:
         var auditRc = Extractor.Run(new[] { corpus, graphPath, frontPath }.Concat(dialectArgs).ToArray());
         Viz.Run(new[] { graphPath, vizPath });
 
-        var (procs, tables) = FrontierCounts(frontPath);
+        var (procs, tables, pending) = FrontierCounts(frontPath);
         Console.WriteLine();
         Console.WriteLine("=== round complete ===");
         Console.WriteLine($"graph: {graphPath}");
         Console.WriteLine($"viz:   {vizPath}   <- open this to review the round");
-        if (procs + tables == 0)
+        if (procs + tables + pending == 0)
         {
             Console.WriteLine("frontier is EMPTY -> nothing left to pull (see the audit above for closure).");
             // the FINAL round's exit code is the closure audit's verdict -- an empty frontier with a
             // disconnected graph must not report success to a CI gate.
             return auditRc;
         }
+        // the pull queries read SQL Server's catalog views. staging them for another dialect hands
+        // the user queries their database cannot run, so say what to do instead.
+        var di = Array.IndexOf(dialectArgs, "--dialect");
+        var dialect = di >= 0 && di + 1 < dialectArgs.Length ? dialectArgs[di + 1].Trim().ToLowerInvariant() : "tsql";
+        if (dialect != "tsql")
+        {
+            Console.WriteLine($"frontier: {procs} procs + {tables} tables still undefined, and no pull queries were staged:");
+            Console.WriteLine($"  the pull queries are written for SQL Server. for {dialect}, add the missing DDL to {corpus} yourself");
+            Console.WriteLine("  (sqlite: sqlite3 your.db .schema > corpus/schema.sql dumps every definition at once), then round again.");
+            return auditRc;
+        }
         Orchestrator.Generate(new[] { frontPath, nextDir });
-        Console.WriteLine($"frontier: {procs} procs + {tables} tables still to pull -> queries staged in {nextDir}/");
-        Console.WriteLine($"next: run those against your db, then  dotnet run -- absorb {nextDir}/*.csv --corpus {corpus}");
-        Console.WriteLine($"      then  dotnet run -- round {corpus}  again.");
+        Console.WriteLine($"frontier: {procs} procs + {tables} tables + {pending} pending from the seed still to pull -> queries staged in {nextDir}/");
+        Console.WriteLine($"next: run those against your db, then  sql-spider absorb {nextDir}/*.csv --corpus {corpus}");
+        Console.WriteLine($"      then  sql-spider round {corpus}  again.");
         return 0;
     }
 
-    static (int procs, int tables) FrontierCounts(string frontPath)
+    static (int procs, int tables, int pending) FrontierCounts(string frontPath)
     {
-        if (!File.Exists(frontPath)) return (0, 0);
+        if (!File.Exists(frontPath)) return (0, 0, 0);
         using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(frontPath));
-        int p = 0, t = 0;
-        if (doc.RootElement.TryGetProperty("frontier_procs", out var pp) && pp.ValueKind == System.Text.Json.JsonValueKind.Array) p = pp.GetArrayLength();
-        if (doc.RootElement.TryGetProperty("frontier_tables", out var tt) && tt.ValueKind == System.Text.Json.JsonValueKind.Array) t = tt.GetArrayLength();
-        return (p, t);
+        int Len(string prop) => doc.RootElement.TryGetProperty(prop, out var a) && a.ValueKind == System.Text.Json.JsonValueKind.Array ? a.GetArrayLength() : 0;
+        return (Len("frontier_procs"), Len("frontier_tables"), Len("frontier_pending"));
     }
 }
 

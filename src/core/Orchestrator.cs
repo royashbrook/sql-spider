@@ -67,7 +67,10 @@ public static class Orchestrator
         "  c.table_name, c.ordinal_position\n";
 
     // real declared FK edges touching in-scope tables (schemas are often FK-sparse, but pull what exists).
-    static string QFkEdges(IEnumerable<string> tables)
+    // inbound = also the keys OTHER tables declare against these (their child tables). only the seed
+    // asks for those: one level of "what points at the root". every later pull is outbound only, so
+    // the spider follows what an object depends on instead of walking the whole database key by key.
+    static string QFkEdges(IEnumerable<string> tables, bool inbound)
     {
         var list = InList(tables);
         return Guard + "select\n" +
@@ -91,7 +94,7 @@ public static class Orchestrator
             "    and cr.column_id = fkc.referenced_column_id\n" +
             "where\n" +
             $"  tp.name in ({list})\n" +
-            $"  or tr.name in ({list})\n" +
+            (inbound ? $"  or tr.name in ({list})\n" : "") +
             "order by\n" +
             "  tp.name, cp.name\n";
     }
@@ -149,23 +152,64 @@ public static class Orchestrator
             Console.WriteLine($"#   <your-adapter>  --query {p}  --out {csv}");
         }
         Console.WriteLine("\n# then fold the CSVs back in:");
-        Console.WriteLine($"#   dotnet run -- absorb {Path.Combine(outdir, "*.csv")} --corpus <corpus-dir>");
+        Console.WriteLine($"#   sql-spider absorb {Path.Combine(outdir, "*.csv")} --corpus <corpus-dir>");
+    }
+
+    // objects are matched by bare name everywhere (the catalog queries compare o.name), so a root
+    // typed as dbo.Orders or [dbo].[Order Details] has to lose its schema and brackets first --
+    // otherwise the seed searches for an object literally named 'dbo.orders' and finds nothing.
+    static string BareName(string s)
+    {
+        s = s.Trim();
+        if (s.EndsWith(']') && s.LastIndexOf('[') >= 0) s = s[(s.LastIndexOf('[') + 1)..^1];
+        else s = s[(s.LastIndexOf('.') + 1)..].Trim('"');
+        return s.Trim().ToLowerInvariant();
     }
 
     // ----- seed: cold start from a single root on a fresh (empty) corpus -----
     public static int Seed(string[] args)
     {
         if (args.Length < 2) throw new CliError("usage: seed <root-object> <outdir>");
-        var root = args[0].Trim().ToLowerInvariant();
+        var root = BareName(args[0]);
+        if (root.Length == 0) throw new CliError($"seed: no object name in '{args[0]}'");
         var outdir = args[1];
         var roots = new[] { root };
         Console.WriteLine($"# COLD START, root '{root}' -> {outdir}\n");
         var written = new List<string>();
-        Emit(outdir, "SeedDef",    QProcDefs(roots),     "root's own module def (proc/view/func)", written);
-        Emit(outdir, "SeedSchema", QTableSchema(roots),  "root's schema (if a table)", written);
-        Emit(outdir, "SeedRefs",   QReverseRoots(roots), $"everything referencing {root}", written);
+        Emit(outdir, "SeedDef",    QProcDefs(roots),       "root's own module def (proc/view/func)", written);
+        Emit(outdir, "SeedSchema", QTableSchema(roots),    "root's schema (if a table)", written);
+        Emit(outdir, "SeedFks",    QFkEdges(roots, true),  $"foreign keys from and to {root} (if a table)", written);
+        Emit(outdir, "SeedRefs",   QReverseRoots(roots),   $"everything referencing {root}", written);
         RunInstruction(written, outdir);
         return 0;
+    }
+
+    // ----- pending: names the seed's pulls pointed at that the corpus does not define yet -----
+    // absorb records the root's referencers in _referencers.json and parks foreign keys whose owning
+    // table is not in the corpus in _fk_edges.json. neither is a parsed reference, so neither can
+    // reach the frontier on its own; extract reads them here and lists them next to the frontier,
+    // and generate/round pull them like any other undefined name. (they used to be written and never
+    // read: seeding on a table gave a one-node corpus and a loop with nothing to pull.)
+    public static List<string> Pending(string corpus, ICollection<string> defined)
+    {
+        var names = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var n in LoadReferencers(corpus)) names.Add(n);
+        foreach (var r in LoadFkPark(corpus))
+        {
+            var ft = (r.GetValueOrDefault("fk_table") ?? "").Trim().ToLowerInvariant();
+            if (ft.Length > 0) names.Add(ft);
+        }
+        return names.Where(n => !defined.Contains(n)).ToList();
+    }
+
+    static string ReferencersPath(string corpus) => Path.Combine(corpus, "_referencers.json");
+
+    static List<string> LoadReferencers(string corpus)
+    {
+        var p = ReferencersPath(corpus);
+        if (!File.Exists(p)) return new();
+        try { return JsonSerializer.Deserialize<List<string>>(File.ReadAllText(p)) ?? new(); }
+        catch (JsonException) { return new(); }
     }
 
     // ----- generate: forward pull for the current frontier -----
@@ -177,19 +221,26 @@ public static class Orchestrator
         if (!File.Exists(frontierPath)) throw new CliError($"frontier file not found: {frontierPath}");
         using var doc = JsonDocument.Parse(File.ReadAllText(frontierPath));
         var root = doc.RootElement;
-        var procs  = ReadStringArray(root, "frontier_procs");
-        var tables = ReadStringArray(root, "frontier_tables");
+        var procs   = ReadStringArray(root, "frontier_procs");
+        var tables  = ReadStringArray(root, "frontier_tables");
+        var pending = ReadStringArray(root, "frontier_pending");
 
-        Console.WriteLine($"# frontier pull -> {outdir}  ({procs.Count} procs, {tables.Count} tables)\n");
-        if (procs.Count == 0 && tables.Count == 0)
+        Console.WriteLine($"# frontier pull -> {outdir}  ({procs.Count} procs, {tables.Count} tables, {pending.Count} pending from the seed)\n");
+        if (procs.Count == 0 && tables.Count == 0 && pending.Count == 0)
         {
             Console.WriteLine("  frontier is empty -- nothing to pull. If the graph is also a single component, you're closed.");
             return 0;
         }
+        // an undefined name's kind is a guess until its definition arrives: anything read in a FROM
+        // looks like a table, but it may be a view, and a referencer may be a view, a proc or a table.
+        // so ask the module catalog about every name, and the table catalogs about every name that
+        // could be a table. a view asked only for its columns used to come back as a fake table.
+        var modules = procs.Concat(tables).Concat(pending).Distinct().ToList();
+        var tablish = tables.Concat(pending).Distinct().ToList();
         var written = new List<string>();
-        if (procs.Count > 0)  Emit(outdir, "ProcDefs",    QProcDefs(procs),     $"{procs.Count} procs", written);
-        if (tables.Count > 0) Emit(outdir, "TableSchema", QTableSchema(tables), $"{tables.Count} tables", written);
-        if (tables.Count > 0) Emit(outdir, "FkEdges",     QFkEdges(tables),     "declared fks", written);
+        Emit(outdir, "ProcDefs", QProcDefs(modules), $"{modules.Count} names: procs, functions, views, triggers", written);
+        if (tablish.Count > 0) Emit(outdir, "TableSchema", QTableSchema(tablish),    $"{tablish.Count} names: columns", written);
+        if (tablish.Count > 0) Emit(outdir, "FkEdges",     QFkEdges(tablish, false), "their declared fks", written);
         RunInstruction(written, outdir);
         return 0;
     }
@@ -299,8 +350,19 @@ public static class Orchestrator
                     if (t.Length == 0) continue;
                     (tbls.TryGetValue(t, out var l) ? l : tbls[t] = new()).Add(r);
                 }
+                int synthesized = 0;
                 foreach (var (t, crows) in tbls)
                 {
+                    // the column catalog lists a VIEW's columns too. if the corpus already holds
+                    // this object's real definition, keep it: a synthesized `create table` written
+                    // over a view threw away everything the view reads.
+                    var existing = Path.Combine(corpus, SafeName(t) + ".sql");
+                    if (File.Exists(existing) && !File.ReadAllText(existing).StartsWith("create table ["))
+                    {
+                        Console.WriteLine($"  {path}: kept the definition already held for {t} (its columns are not a table schema)");
+                        continue;
+                    }
+                    synthesized++;
                     crows.Sort((a, b) => Ord(a).CompareTo(Ord(b)));
                     var cols = new List<string>();
                     foreach (var r in crows)
@@ -321,7 +383,7 @@ public static class Orchestrator
                     File.WriteAllText(Path.Combine(corpus, SafeName(t) + ".sql"), body);
                     wrote++;
                 }
-                Console.WriteLine($"  {path}: absorbed schema for {tbls.Count} tables");
+                Console.WriteLine($"  {path}: absorbed schema for {synthesized} tables");
             }
             else if (hdr.Contains("fk_table"))                                     // fk edges -> park, then materialize as DDL
             {
@@ -330,9 +392,10 @@ public static class Orchestrator
             }
             else if (hdr.Contains("referencing"))                                  // reverse roots -> proc list to pull next
             {
-                var names = new SortedSet<string>(rows.Select(r => (r.GetValueOrDefault("referencing") ?? "").Trim().ToLowerInvariant()).Where(s => s.Length > 0));
-                File.WriteAllText(Path.Combine(corpus, "_referencers.json"), JsonSerializer.Serialize(names, new JsonSerializerOptions { WriteIndented = true }));
-                Console.WriteLine($"  {path}: {names.Count} root referencers (-> _referencers.json; feed to the next reverse pull)");
+                var names = new SortedSet<string>(rows.Select(r => (r.GetValueOrDefault("referencing") ?? "").Trim().ToLowerInvariant()).Where(s => s.Length > 0), StringComparer.Ordinal);
+                foreach (var n in LoadReferencers(corpus)) names.Add(n);   // a second seed adds to the list, it does not replace it
+                File.WriteAllText(ReferencersPath(corpus), JsonSerializer.Serialize(names, new JsonSerializerOptions { WriteIndented = true }));
+                Console.WriteLine($"  {path}: {names.Count} root referencers (-> _referencers.json; the next round pulls the ones the corpus does not have)");
             }
             else
             {
