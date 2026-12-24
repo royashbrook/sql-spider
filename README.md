@@ -83,6 +83,13 @@ or any node has no edges. So you can wire it into a build or CI step. When it pr
 `OK: single connected component, no orphans` you have a complete, self-consistent dependency
 closure around your seed, within the [known limits](#known-limits).
 
+Exit 2 is that verdict and nothing else. The output says so and lists each reason on its own
+line: `open frontier: N names referenced but not defined (...)` with the count split by kind, or
+`parse failed: 1 file: name.sql`. If you keep a frontier open on purpose, exit 2 with only the
+`open frontier` line is your expected result. Exit 1 is an error: a bad argument, an empty
+corpus folder, or a state file (`_referencers.json`, `_fk_edges.json`, `_unresolved.json`) that
+no longer parses. A broken state file is never read as empty.
+
 ## Dialects
 
 The headline design: **sql-spider is a dialect-agnostic dependency-graph engine.** Graph assembly,
@@ -268,8 +275,9 @@ dotnet run -- seed Orders stage/
 dotnet run -- absorb stage/*.csv --corpus corpus/
 
 dotnet run -- round corpus/
-# run each corpus/_next/*.sql against your database, save each result as a CSV next to it
-dotnet run -- absorb corpus/_next/*.csv --corpus corpus/
+# round prints this round's batch, e.g. corpus/_next/20240101120000-*.sql
+# run each file of THAT batch against your database, save each result as a CSV next to it
+dotnet run -- absorb 'corpus/_next/20240101120000-*.csv' --corpus corpus/
 dotnet run -- round corpus/
 # ...and again, until round prints "frontier is EMPTY"
 ```
@@ -280,8 +288,11 @@ those depend on, all the way down. An object that references something *other* t
 not pulled just because it exists. To widen the map, seed again from another object into the
 same corpus.
 
-`_next/` keeps the queries and CSVs of earlier rounds. Re-running or re-absorbing them is
-harmless, just slower; clear the folder between rounds if you prefer.
+Every `seed`, `round` and `generate` stages one **batch**: all its files share a timestamp id
+that nothing already in the folder uses, and the tool prints how many files it staged and the
+exact pattern for them (`<id>-*.sql`) and for their results (`<id>-*.csv`). Use that pattern, not
+`_next/*.sql`: earlier rounds' files are kept on disk, and a bare glob would run every old query
+again. The first `seed` into an empty `stage/` is the one place a bare `*.sql` is the batch.
 
 The same loop by hand, one pass (this is what `round` composes):
 
@@ -321,7 +332,9 @@ dotnet run -- absorb   stage/*.csv --corpus corpus/
   characters; the count is fixed in `Orchestrator.cs`.
 - **Reading definitions needs permission.** The login running the queries needs
   `VIEW DEFINITION` (or membership that implies it) on the objects. Without it definitions come
-  back empty or not at all; `absorb` names the empty ones.
+  back empty or not at all. `absorb` names the empty ones and records them in `_unresolved.json`;
+  `extract` lists them as UNRESOLVED and will not report closure until a real definition arrives.
+  Their columns are never used to make up a table in their place.
 - **SQLite views and triggers are read more loosely.** Triggers go through a small regex, and a
   view's read of a table inside a derived table (`from (select ... from t) q`) is missed.
 

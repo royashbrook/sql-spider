@@ -129,7 +129,9 @@ whole run.
 
 The login behind the adapter needs more than `select` on tables: reading procedure and view text
 needs `VIEW DEFINITION` on those objects (or a role that implies it). Without it the definition
-queries return nothing or empty text. `absorb` names any definition that came back empty; if you
+queries return nothing or empty text. `absorb` names any definition that came back empty and keeps
+it UNRESOLVED (it never invents a table from that object's columns, and `extract` will not report
+closure while one remains); if you
 see that, stop and ask for the permission rather than looping.
 
 ## Step 2: set up a working directory
@@ -176,14 +178,17 @@ review), and either reports closure or stages the next pull queries in `corpus/_
 a frontier left:
 
 ```sh
-# run corpus/_next/*.sql through your adapter, save CSVs into corpus/_next/, then:
-spider absorb corpus/_next/*.csv --corpus corpus/
+# round prints this round's batch: "staged 3 query files in this batch: corpus/_next/<id>-*.sql"
+# run exactly those through your adapter, save each CSV next to its query, then:
+spider absorb 'corpus/_next/<id>-*.csv' --corpus corpus/
 spider round corpus/      # again
 ```
 
 `round` and `absorb` print their next step as `sql-spider <command>`; that is this tool, so run it
-as `spider <command>`. `_next/` keeps earlier rounds' queries and CSVs; running them again is
-harmless, or clear the folder between rounds.
+as `spider <command>`. **Run only the batch the round printed.** `_next/` keeps every earlier
+round's queries and CSVs, so `_next/*.sql` would send all the old queries to the database again.
+Each round's files share one id; the printed `<id>-*.sql` and `<id>-*.csv` patterns match that
+round and nothing older. The staged-file count is printed too; check your adapter ran that many.
 
 Each round pulls what the last one found, so the frontier usually grows before it shrinks.
 **Default to one round at a time** so a human can open the viz and decide whether to keep pulling,

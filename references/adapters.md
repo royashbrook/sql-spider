@@ -91,7 +91,7 @@ have, post-process its output into proper quoted CSV first.
 However the CSVs were produced, fold them back in the same way:
 
 ```sh
-spider absorb stage/*.csv --corpus corpus/     # or corpus/_next/*.csv on later rounds
+spider absorb stage/*.csv --corpus corpus/     # on later rounds: the '<id>-*.csv' pattern round printed
 spider round corpus/
 ```
 
