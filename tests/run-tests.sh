@@ -215,6 +215,12 @@ out=$(RUN round "$WORK/sqf" --dialect sqlite 2>&1)
 [ -d "$WORK/sqf/_next" ] && fail "round --dialect sqlite stages no SQL Server queries" || ok "round --dialect sqlite stages no SQL Server queries"
 check "and says what to do instead" "$out" "the pull queries are written for SQL Server"
 
+echo "== quiet failures =="
+mkdir -p "$WORK/blank"
+printf 'object_name,object_type,d00\nsecret_proc,SQL_STORED_PROCEDURE,\nokproc,SQL_STORED_PROCEDURE,create procedure okproc as select 1\n' > "$WORK/blank/defs.csv"
+out=$(RUN absorb "$WORK/blank/defs.csv" --corpus "$WORK/blank/corpus" 2>&1)
+check "a definition that comes back empty is named" "$out" "EMPTY definition, skipped: secret_proc"
+
 echo
 echo "== results: $PASS passed, $FAIL failed =="
 [ $FAIL -eq 0 ] || exit 1

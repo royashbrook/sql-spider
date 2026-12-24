@@ -328,6 +328,7 @@ public static class Orchestrator
             if (hdr.Contains("object_name") && hdr.Any(k => k.StartsWith("d0")))   // chunked module defs
             {
                 int n = 0;
+                var blank = new List<string>();
                 foreach (var r in rows)
                 {
                     var name = (r.GetValueOrDefault("object_name") ?? "").Trim().ToLowerInvariant();
@@ -335,11 +336,16 @@ public static class Orchestrator
                     var sb = new StringBuilder();
                     for (int i = 0; i < Chunks; i++) sb.Append(r.GetValueOrDefault($"d{i:D2}") ?? "");
                     var body = sb.ToString();
-                    if (body.Trim().Length == 0) continue;
+                    if (body.Trim().Length == 0) { blank.Add(name); continue; }
                     File.WriteAllText(Path.Combine(corpus, SafeName(name) + ".sql"), body);
                     wrote++; n++;
                 }
                 Console.WriteLine($"  {path}: absorbed {n} module definitions");
+                // a row with a name and no text is not "nothing to do": the object exists and its
+                // definition was withheld. say which, so it is not mistaken for a finished pull.
+                if (blank.Count > 0)
+                    Console.WriteLine($"  {path}: {blank.Count} came back with an EMPTY definition, skipped: {string.Join(", ", blank)}" +
+                        "  (encrypted module, or the login cannot read definitions: it needs VIEW DEFINITION)");
             }
             else if (hdr.Contains("table_name") && hdr.Contains("column_name"))    // table schema -> synth create table
             {
