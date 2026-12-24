@@ -252,6 +252,21 @@ check "a CTE in a view is not a phantom table (7 nodes, 7 edges)" "$out" "nodes:
 check "the dump closes" "$out" "OK: single connected component"
 [ $rc -eq 0 ] && ok "round on the dump exits 0" || fail "round on the dump exits 0 (got $rc)"
 
+echo "== state files that do not parse =="
+mkdir -p "$WORK/st1"
+printf 'create table dbo.hub (id int);\ngo\ncreate procedure dbo.p as select * from dbo.hub;\n' > "$WORK/st1/x.sql"
+printf '[\n  "usp_a",\n  "usp_' > "$WORK/st1/_referencers.json"
+out=$(RUN extract "$WORK/st1" 2>&1); rc=$?
+check "a cut-off _referencers.json is an error that names the file" "$out" "_referencers.json"
+case "$out" in *"Closure holds"*) fail "and is never read as 'no referencers'";; *) ok "and is never read as 'no referencers'";; esac
+[ $rc -eq 1 ] && ok "extract exits 1 on it" || fail "extract exits 1 on it (got $rc)"
+mkdir -p "$WORK/st2"
+cp "$WORK/st1/x.sql" "$WORK/st2/x.sql"
+printf '[{"fk_table":"kid","fk_col' > "$WORK/st2/_fk_edges.json"
+out=$(RUN extract "$WORK/st2" 2>&1); rc=$?
+check "a cut-off _fk_edges.json is an error that names the file" "$out" "_fk_edges.json"
+[ $rc -eq 1 ] && ok "extract exits 1 on it too" || fail "extract exits 1 on it too (got $rc)"
+
 echo
 echo "== results: $PASS passed, $FAIL failed =="
 [ $FAIL -eq 0 ] || exit 1

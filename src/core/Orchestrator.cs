@@ -202,6 +202,12 @@ public static class Orchestrator
         return names.Where(n => !defined.Contains(n)).ToList();
     }
 
+    // a state file that does not parse is an error, never "nothing recorded". read as empty, a
+    // half-written _referencers.json dropped every referencer and the run reported closure.
+    static CliError BadState(string path, JsonException e) => new CliError(
+        $"{path} is not readable ({e.Message.Split('\n')[0].Trim()}). It records what is still to pull, so nothing is assumed: " +
+        "restore the file, or delete it and absorb the seed's CSVs again.");
+
     static string ReferencersPath(string corpus) => Path.Combine(corpus, "_referencers.json");
 
     static List<string> LoadReferencers(string corpus)
@@ -209,7 +215,7 @@ public static class Orchestrator
         var p = ReferencersPath(corpus);
         if (!File.Exists(p)) return new();
         try { return JsonSerializer.Deserialize<List<string>>(File.ReadAllText(p)) ?? new(); }
-        catch (JsonException) { return new(); }
+        catch (JsonException e) { throw BadState(p, e); }
     }
 
     // ----- generate: forward pull for the current frontier -----
@@ -425,7 +431,7 @@ public static class Orchestrator
         {
             return JsonSerializer.Deserialize<List<Dictionary<string, string>>>(File.ReadAllText(p)) ?? new();
         }
-        catch (JsonException) { return new(); }   // pre-fix concatenated-array files: start fresh, rows re-pull
+        catch (JsonException e) { throw BadState(p, e); }
     }
 
     static void MaterializeFks(string corpus, List<Dictionary<string, string>> parked)
