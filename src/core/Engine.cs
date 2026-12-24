@@ -207,7 +207,9 @@ public static class Engine
         // closed = nothing left to pull AND everything parsed AND one component with no orphans. a
         // connected graph that still names undefined objects, or that skipped a file it could not
         // parse, is not a closure: it only looks like one because the missing part is not drawn yet.
-        int undefinedCount = frontierProcs.Count + frontierTables.Count + pending.Count;
+        // modules whose text came back empty: known to exist, definition withheld. never closed.
+        var unresolved = Orchestrator.LoadUnresolved(dir).Where(n => !defined.ContainsKey(n)).OrderBy(x => x, StringComparer.Ordinal).ToList();
+        int undefinedCount = frontierProcs.Concat(frontierTables).Concat(pending).Concat(unresolved).Distinct().Count();
         bool connected = components.Count <= 1 && degreeZero.Count == 0;
         bool closed = connected && undefinedCount == 0 && parseFail == 0;
 
@@ -218,6 +220,7 @@ public static class Engine
             ["frontier_procs"] = frontierProcs,
             ["frontier_tables"] = frontierTables,
             ["frontier_pending"] = pending,
+            ["unresolved"] = unresolved,
             ["stats"] = new Dictionary<string, object>
             {
                 ["nodes"] = jnodes.Count, ["object_nodes"] = nodes.Count, ["edges"] = jlinks.Count, ["object_edges"] = edgeSet.Count,
@@ -248,6 +251,8 @@ public static class Engine
         Console.WriteLine($"FRONTIER: {frontierProcs.Count} undefined procs, {frontierTables.Count} undefined tables (the spider's next pull)");
         if (pending.Count > 0)
             Console.WriteLine($"PENDING: {pending.Count} objects the seed's pulls pointed at, not in the corpus yet: {string.Join(", ", pending.Take(20))}{(pending.Count > 20 ? " ..." : "")}");
+        if (unresolved.Count > 0)
+            Console.WriteLine($"UNRESOLVED: {unresolved.Count} with an empty definition: {string.Join(", ", unresolved.Take(20))}{(unresolved.Count > 20 ? " ..." : "")}  (encrypted, or the login cannot read definitions)");
         Console.WriteLine($"wrote {outPath}");
         Console.WriteLine($"wrote {frontOut}");
         if (graphifyPath != null)

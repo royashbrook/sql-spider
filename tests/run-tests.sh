@@ -219,7 +219,7 @@ echo "== quiet failures =="
 mkdir -p "$WORK/blank"
 printf 'object_name,object_type,d00\nsecret_proc,SQL_STORED_PROCEDURE,\nokproc,SQL_STORED_PROCEDURE,create procedure okproc as select 1\n' > "$WORK/blank/defs.csv"
 out=$(RUN absorb "$WORK/blank/defs.csv" --corpus "$WORK/blank/corpus" 2>&1)
-check "a definition that comes back empty is named" "$out" "EMPTY definition, skipped: secret_proc"
+check "a definition that comes back empty is named" "$out" "EMPTY definition, left UNRESOLVED: secret_proc"
 
 echo "== names that are not local objects (t-sql) =="
 mkdir -p "$WORK/cte"
@@ -277,6 +277,31 @@ out=$(RUN absorb "$WORK/fko/fk.csv" --corpus "$WORK/fko/corpus" 2>&1); rc=$?
 check "and says what it did" "$out" "1 foreign keys added"
 case "$out" in *"nothing absorbed"*) fail "and does not say nothing was absorbed";; *) ok "and does not say nothing was absorbed";; esac
 check "the key is in the table's DDL" "$(cat "$WORK/fko/corpus/kid.sql")" "add foreign key ([hub_id]) references [hub]"
+
+echo "== an empty definition stays unresolved =="
+# the module catalog says `hidden` is a view and returns no text for it (no permission, or
+# encrypted); the column catalog still lists its columns. it must not become a made-up table.
+hid() { # hid <dir>
+  mkdir -p "$1"
+  printf 'object_name,object_type,d00\nconsumer,SQL_STORED_PROCEDURE,create procedure dbo.consumer as select id from dbo.hidden\nhidden,VIEW,\n' > "$1/defs.csv"
+  printf 'table_name,column_name,ordinal,data_type,max_length,is_nullable\nhidden,id,1,int,,NO\n' > "$1/cols.csv"
+}
+for order in "defs cols" "cols defs"; do
+  d="$WORK/hid_${order// /_}"; hid "$d"; o=($order)
+  RUN absorb "$d/${o[0]}.csv" "$d/${o[1]}.csv" --corpus "$d/corpus" >/dev/null 2>&1
+  [ -f "$d/corpus/hidden.sql" ] && fail "($order) no table is invented for a view with an empty definition" || ok "($order) no table is invented for a view with an empty definition"
+  out=$(RUN extract "$d/corpus" 2>&1); rc=$?
+  check "($order) extract lists it as unresolved" "$out" "UNRESOLVED: 1 with an empty definition: hidden"
+  [ $rc -eq 2 ] && ok "($order) and the closure stays open" || fail "($order) and the closure stays open (got exit $rc)"
+done
+RUN absorb "$d/cols.csv" --corpus "$d/corpus" >/dev/null 2>&1
+[ -f "$d/corpus/hidden.sql" ] && fail "its columns arriving again in a later round still invent nothing" || ok "its columns arriving again in a later round still invent nothing"
+printf 'object_name,object_type,d00\nhidden,VIEW,create view dbo.hidden as select 1 as id\n' > "$d/real.csv"
+RUN absorb "$d/real.csv" --corpus "$d/corpus" >/dev/null 2>&1
+out=$(RUN extract "$d/corpus" 2>&1); rc=$?
+check "a real body clears it" "$out" "OK: single connected component"
+case "$out" in *"UNRESOLVED"*) fail "and it is no longer listed";; *) ok "and it is no longer listed";; esac
+[ $rc -eq 0 ] && ok "and extract exits 0" || fail "and extract exits 0 (got $rc)"
 
 echo
 echo "== results: $PASS passed, $FAIL failed =="

@@ -209,6 +209,15 @@ public static class Orchestrator
         "restore the file, or delete it and absorb the seed's CSVs again.");
 
     static string ReferencersPath(string corpus) => Path.Combine(corpus, "_referencers.json");
+    static string UnresolvedPath(string corpus) => Path.Combine(corpus, "_unresolved.json");
+
+    public static List<string> LoadUnresolved(string corpus)
+    {
+        var p = UnresolvedPath(corpus);
+        if (!File.Exists(p)) return new();
+        try { return JsonSerializer.Deserialize<List<string>>(File.ReadAllText(p)) ?? new(); }
+        catch (JsonException e) { throw BadState(p, e); }
+    }
 
     static List<string> LoadReferencers(string corpus)
     {
@@ -305,6 +314,9 @@ public static class Orchestrator
         // so the normal extract FK parsing picks them up and FK-only rings actually close. (the old
         // behavior wrote a sidecar json that NOTHING read; the loop silently declared closure early.)
         var fkParked = LoadFkPark(corpus);
+        // names the module catalog knows (a view, proc, function or trigger) whose text came back
+        // empty. they stay here until a real body arrives, and nothing else may stand in for them.
+        var unresolved = new SortedSet<string>(LoadUnresolved(corpus), StringComparer.Ordinal);
 
         // windows shells don't expand globs for native exes, so  arrives as a
         // literal string; expand it in-process so the documented command works everywhere.
@@ -342,15 +354,23 @@ public static class Orchestrator
                     var sb = new StringBuilder();
                     for (int i = 0; i < Chunks; i++) sb.Append(r.GetValueOrDefault($"d{i:D2}") ?? "");
                     var body = sb.ToString();
-                    if (body.Trim().Length == 0) { blank.Add(name); continue; }
-                    File.WriteAllText(Path.Combine(corpus, SafeName(name) + ".sql"), body);
+                    var file = Path.Combine(corpus, SafeName(name) + ".sql");
+                    if (body.Trim().Length == 0)
+                    {
+                        blank.Add(name); unresolved.Add(name);
+                        // its columns may already have been turned into a table by an earlier CSV
+                        if (File.Exists(file) && File.ReadAllText(file).StartsWith("create table [")) File.Delete(file);
+                        continue;
+                    }
+                    unresolved.Remove(name);
+                    File.WriteAllText(file, body);
                     wrote++; n++;
                 }
                 Console.WriteLine($"  {path}: absorbed {n} module definitions");
                 // a row with a name and no text is not "nothing to do": the object exists and its
                 // definition was withheld. say which, so it is not mistaken for a finished pull.
                 if (blank.Count > 0)
-                    Console.WriteLine($"  {path}: {blank.Count} came back with an EMPTY definition, skipped: {string.Join(", ", blank)}" +
+                    Console.WriteLine($"  {path}: {blank.Count} came back with an EMPTY definition, left UNRESOLVED: {string.Join(", ", blank)}" +
                         "  (encrypted module, or the login cannot read definitions: it needs VIEW DEFINITION)");
             }
             else if (hdr.Contains("table_name") && hdr.Contains("column_name"))    // table schema -> synth create table
@@ -368,6 +388,11 @@ public static class Orchestrator
                     // the column catalog lists a VIEW's columns too. if the corpus already holds
                     // this object's real definition, keep it: a synthesized `create table` written
                     // over a view threw away everything the view reads.
+                    if (unresolved.Contains(t))
+                    {
+                        Console.WriteLine($"  {path}: {t} is a module whose definition came back empty; its columns are not used to invent a table");
+                        continue;
+                    }
                     var existing = Path.Combine(corpus, SafeName(t) + ".sql");
                     if (File.Exists(existing) && !File.ReadAllText(existing).StartsWith("create table ["))
                     {
@@ -417,6 +442,8 @@ public static class Orchestrator
             }
         }
         int fks = MaterializeFks(corpus, fkParked);
+        if (unresolved.Count > 0) File.WriteAllText(UnresolvedPath(corpus), JsonSerializer.Serialize(unresolved, new JsonSerializerOptions { WriteIndented = true }));
+        else if (File.Exists(UnresolvedPath(corpus))) File.Delete(UnresolvedPath(corpus));
         Console.WriteLine($"absorbed -> {wrote} new .sql files in {corpus}, {fks} foreign keys added to tables already there");
         // a pull that brings back only foreign keys, or only names to pull next, did its job.
         if (wrote == 0 && fks == 0 && noted == 0) { Console.Error.WriteLine("absorb: nothing absorbed -- check the CSV paths/contents"); return 1; }
