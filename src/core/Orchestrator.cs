@@ -245,8 +245,19 @@ public static class Orchestrator
 
     // the first line of every table absorb builds from column rows. it says the file is a stand-in,
     // not the object's own definition, and it is the ONLY kind of file a real definition may replace.
-    const string Placeholder = "-- built by sql-spider from the column catalog: a stand-in, not the object's own definition\n";
-    static bool IsPlaceholder(string file) => File.ReadAllText(file).StartsWith(Placeholder);
+    const string Marker = "-- built by sql-spider from the column catalog: a stand-in, not the object's own definition";
+    const string Placeholder = Marker + "\n" +
+        "-- this file is generated. it is replaced when the object's real definition is pulled, and edits to it are lost.\n" +
+        "-- to keep an edited version, delete the first line of this file: without it the file is treated as yours.\n";
+    // the marker is the FIRST LINE and nothing else, compared exactly, with the line ending taken
+    // off first: a checkout or an editor may turn LF into CRLF (or a lone CR), and a file that then
+    // stopped being recognised was taken for a real definition.
+    static bool IsPlaceholder(string file)
+    {
+        var text = File.ReadAllText(file);
+        int end = text.IndexOfAny(new[] { '\r', '\n' });
+        return string.Equals(end < 0 ? text : text[..end], Marker, StringComparison.Ordinal);
+    }
 
     public static List<string> LoadUnresolved(string corpus)
     {
@@ -432,6 +443,7 @@ public static class Orchestrator
                         continue;
                     }
                     File.WriteAllText(file, body);
+                    stale.Remove(name);   // a body written for the name, by any path, is what was pulled
                     wrote++; n++;
                 }
                 Console.WriteLine($"  {path}: absorbed {n} module definitions");

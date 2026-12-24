@@ -473,6 +473,61 @@ out=$(RUN extract "$d/corpus" 2>&1); rc=$?
 [ $rc -eq 0 ] && ok "extract is clean again" || fail "extract is clean again (got $rc)"
 case "$out" in *"stale:"*) fail "and no longer reports stale";; *) ok "and no longer reports stale";; esac
 
+echo "== the stand-in marker, whatever the line endings =="
+# a stand-in table built from columns, its line endings changed by an editor or by git, then
+# the module catalog says the name is a view with no text. it is still a stand-in: unresolved.
+for le in lf crlf cr; do
+  d="$WORK/le_$le"; mkdir -p "$d"; colsrow "$d/cols.csv"; blankrow "$d/blank.csv"
+  RUN absorb "$d/cols.csv" --corpus "$d/corpus" >/dev/null 2>&1
+  f="$d/corpus/hidden.sql"
+  case $le in
+    crlf) awk '{ printf "%s\r\n", $0 }' "$f" > "$f.new" && mv "$f.new" "$f";;
+    cr)   tr '\n' '\r' < "$f" > "$f.new" && mv "$f.new" "$f";;
+  esac
+  printf 'create procedure dbo.p as select id from dbo.hidden\n' > "$d/corpus/p.sql"
+  RUN absorb "$d/blank.csv" --corpus "$d/corpus" >/dev/null 2>&1
+  out=$(RUN extract "$d/corpus" 2>&1); rc=$?
+  check "($le) a stand-in is recognised and the name stays unresolved" "$out" "UNRESOLVED: 1 with an empty definition: hidden"
+  [ $rc -eq 2 ] && ok "($le) and extract exits 2" || fail "($le) and extract exits 2 (got $rc)"
+done
+
+echo "== a stand-in is disposable, a file without the marker is yours =="
+d="$WORK/standin"; mkdir -p "$d"; colsrow "$d/cols.csv"; blankrow "$d/blank.csv"; realrow "$d/real.csv"
+RUN absorb "$d/cols.csv" --corpus "$d/corpus" >/dev/null 2>&1
+f="$d/corpus/hidden.sql"
+check "the stand-in says on its first lines that edits to it are lost" "$(head -3 "$f")" "edits to it are lost"
+check "and how to keep an edited version" "$(head -3 "$f")" "delete the first line"
+printf -- '-- my note\n' >> "$f"
+RUN absorb "$d/real.csv" --corpus "$d/corpus" >/dev/null 2>&1
+check "a stand-in with a note added is still replaced by the real definition" "$(cat "$f")" "create view dbo.hidden"
+d="$WORK/mine"; mkdir -p "$d"; colsrow "$d/cols.csv"; blankrow "$d/blank.csv"; realrow "$d/real.csv"
+RUN absorb "$d/cols.csv" --corpus "$d/corpus" >/dev/null 2>&1
+f="$d/corpus/hidden.sql"
+tail -n +2 "$f" > "$f.new" && mv "$f.new" "$f"        # the user removes the marker line
+before=$(snap "$d/corpus")
+RUN absorb "$d/blank.csv" --corpus "$d/corpus" >/dev/null 2>&1
+[ -f "$d/corpus/_unresolved.json" ] && fail "with the marker line removed the file is a real definition (not unresolved)" || ok "with the marker line removed the file is a real definition (not unresolved)"
+out=$(RUN absorb "$d/real.csv" --corpus "$d/corpus" 2>&1)
+kept "$d/corpus" "$before" && ok "and a pulled definition does not replace it" || fail "and a pulled definition does not replace it"
+check "it is listed as differing instead" "$out" "1 differ from the file already there, left alone: hidden"
+
+echo "== stale: round's exit code, and what clears it =="
+d="$WORK/stale"; mkdir -p "$d/corpus"
+printf 'create table dbo.t (id int);\n' > "$d/corpus/t.sql"
+printf 'create proc dbo.consumer as select * from dbo.t join dbo.unknown u on u.id = t.id\n' > "$d/corpus/consumer.sql"
+printf 'object_name,object_type,d00\nconsumer,SQL_STORED_PROCEDURE,create proc dbo.consumer as select id from dbo.t\n' > "$d/changed.csv"
+RUN absorb "$d/changed.csv" --corpus "$d/corpus" >/dev/null 2>&1
+out=$(RUN round "$d/corpus" 2>&1); rc=$?
+check "a round with a stale file still stages its pulls" "$out" "staged 3 query files in this batch"
+check "and says the run is not clean because of stale" "$out" "exit 2 (a verdict, not a crash): the pulls above are staged, and the run is not clean: stale: 1 definition differs"
+[ $rc -eq 2 ] && ok "and exits 2" || fail "and exits 2 (got $rc)"
+mv "$d/corpus/consumer.sql" "$d/saved.sql"
+out=$(RUN absorb "$d/changed.csv" --corpus "$d/corpus" --replace 2>&1); rc=$?
+[ -f "$d/corpus/_stale.json" ] && fail "a body written to a new file clears the stale name" || ok "a body written to a new file clears the stale name"
+[ $rc -eq 0 ] && ok "and that absorb exits 0" || fail "and that absorb exits 0 (got $rc)"
+out=$(RUN extract "$d/corpus" 2>&1); rc=$?
+[ $rc -eq 0 ] && ok "and extract is clean" || fail "and extract is clean (got $rc)"
+
 echo
 echo "== results: $PASS passed, $FAIL failed =="
 [ $FAIL -eq 0 ] || exit 1

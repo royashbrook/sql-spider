@@ -127,6 +127,14 @@ or one reviewable round at a time:
         Console.WriteLine($"next: run each {Orchestrator.BatchPattern(nextDir, "sql")} against your db (this round's files only), then");
         Console.WriteLine($"      sql-spider absorb {Orchestrator.BatchPattern(nextDir, "csv")} --corpus {corpus}");
         Console.WriteLine($"      then  sql-spider round {corpus}  again.");
+        // staged pulls do not make the run clean: files left alone although the database has
+        // different text are the same verdict here as from extract and absorb.
+        var stale = Orchestrator.LoadStale(corpus);
+        if (stale.Count > 0)
+        {
+            Console.WriteLine("exit 2 (a verdict, not a crash): the pulls above are staged, and the run is not clean: " + Orchestrator.StaleLine(stale));
+            return 2;
+        }
         return 0;
     }
 
