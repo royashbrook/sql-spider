@@ -226,6 +226,11 @@ public static class Orchestrator
     static string ReferencersPath(string corpus) => Path.Combine(corpus, "_referencers.json");
     static string UnresolvedPath(string corpus) => Path.Combine(corpus, "_unresolved.json");
 
+    // the first line of every table absorb builds from column rows. it says the file is a stand-in,
+    // not the object's own definition, and it is the ONLY kind of file a real definition may replace.
+    const string Placeholder = "-- built by sql-spider from the column catalog: a stand-in, not the object's own definition\n";
+    static bool IsPlaceholder(string file) => File.ReadAllText(file).StartsWith(Placeholder);
+
     public static List<string> LoadUnresolved(string corpus)
     {
         var p = UnresolvedPath(corpus);
@@ -349,19 +354,29 @@ public static class Orchestrator
             else expanded.Add(path);
         }
 
-        int wrote = 0, noted = 0;   // noted = rows recorded for a later round (parked keys, referencers)
+        int wrote = 0, noted = 0;   // noted = rows recorded for a later round (parked keys, referencers, empty definitions)
+        // read every CSV first, then take the module definitions BEFORE anything else. what the
+        // module catalog says about a name (it is a view, and here is its text, or its text was
+        // withheld) has to be known before the column rows are looked at, whatever order the files
+        // were given in. that way a table is never made up for such a name and nothing ever has to
+        // be taken back: absorb deletes no file, and rewrites only its own placeholder tables.
+        var loaded = new List<(string path, List<Dictionary<string, string>> rows, HashSet<string> hdr)>();
         foreach (var path in expanded)
         {
             if (!File.Exists(path)) { Console.WriteLine($"  {path}: not found"); continue; }
             if (new FileInfo(path).Length == 0) { Console.WriteLine($"  {path}: empty (no rows)"); continue; }
-            var rows = Csv.Read(path);
-            if (rows.Count == 0) { Console.WriteLine($"  {path}: no rows"); continue; }
-            var hdr = new HashSet<string>(rows[0].Keys);
+            var csvRows = Csv.Read(path);
+            if (csvRows.Count == 0) { Console.WriteLine($"  {path}: no rows"); continue; }
+            loaded.Add((path, csvRows, new HashSet<string>(csvRows[0].Keys)));
+        }
+        static bool IsModules(HashSet<string> h) => h.Contains("object_name") && h.Any(k => k.StartsWith("d0"));
+        foreach (var (path, rows, hdr) in loaded.OrderBy(l => IsModules(l.hdr) ? 0 : 1))
+        {
 
-            if (hdr.Contains("object_name") && hdr.Any(k => k.StartsWith("d0")))   // chunked module defs
+            if (IsModules(hdr))   // chunked module defs
             {
                 int n = 0;
-                var blank = new List<string>();
+                var blank = new List<string>(); var heldBlank = new List<string>(); var keptOver = new List<string>();
                 foreach (var r in rows)
                 {
                     var name = (r.GetValueOrDefault("object_name") ?? "").Trim().ToLowerInvariant();
@@ -370,14 +385,24 @@ public static class Orchestrator
                     for (int i = 0; i < Chunks; i++) sb.Append(r.GetValueOrDefault($"d{i:D2}") ?? "");
                     var body = sb.ToString();
                     var file = Path.Combine(corpus, SafeName(name) + ".sql");
+                    bool held = File.Exists(file) && !IsPlaceholder(file);   // a definition absorb did not make up
                     if (body.Trim().Length == 0)
                     {
+                        noted++;
+                        // unresolved means: known to be a module, and NO real body for it here. a
+                        // definition already in the folder is a real body, so the name is not listed.
+                        if (held) { heldBlank.Add(name); continue; }
                         blank.Add(name); unresolved.Add(name);
-                        // its columns may already have been turned into a table by an earlier CSV
-                        if (File.Exists(file) && File.ReadAllText(file).StartsWith("create table [")) File.Delete(file);
                         continue;
                     }
                     unresolved.Remove(name);
+                    if (held)
+                    {
+                        // a file that is not absorb's own placeholder is never rewritten, not even
+                        // with the database's text: it may be edited by hand.
+                        if (File.ReadAllText(file) != body) keptOver.Add(name);
+                        continue;
+                    }
                     File.WriteAllText(file, body);
                     wrote++; n++;
                 }
@@ -387,6 +412,10 @@ public static class Orchestrator
                 if (blank.Count > 0)
                     Console.WriteLine($"  {path}: {blank.Count} came back with an EMPTY definition, left UNRESOLVED: {string.Join(", ", blank)}" +
                         "  (encrypted module, or the login cannot read definitions: it needs VIEW DEFINITION)");
+                if (heldBlank.Count > 0)
+                    Console.WriteLine($"  {path}: {heldBlank.Count} came back with an EMPTY definition but already have one in {corpus}, left as they are: {string.Join(", ", heldBlank)}");
+                if (keptOver.Count > 0)
+                    Console.WriteLine($"  {path}: {keptOver.Count} already have a different definition in {corpus}, NOT overwritten: {string.Join(", ", keptOver)}  (delete the file to take the pulled one)");
             }
             else if (hdr.Contains("table_name") && hdr.Contains("column_name"))    // table schema -> synth create table
             {
@@ -409,9 +438,9 @@ public static class Orchestrator
                         continue;
                     }
                     var existing = Path.Combine(corpus, SafeName(t) + ".sql");
-                    if (File.Exists(existing) && !File.ReadAllText(existing).StartsWith("create table ["))
+                    if (File.Exists(existing))
                     {
-                        Console.WriteLine($"  {path}: kept the definition already held for {t} (its columns are not a table schema)");
+                        Console.WriteLine($"  {path}: {t} already has a definition in {corpus}; its columns do not replace it");
                         continue;
                     }
                     synthesized++;
@@ -431,7 +460,7 @@ public static class Orchestrator
                         cols.Add($"    , [{cn}] {dt}{nn}");
                     }
                     // first column has no leading comma
-                    var body = $"create table [{t}] (\n      " + (cols.Count > 0 ? string.Join("\n", cols)[6..] : "") + "\n)\n";
+                    var body = Placeholder + $"create table [{t}] (\n      " + (cols.Count > 0 ? string.Join("\n", cols)[6..] : "") + "\n)\n";
                     File.WriteAllText(Path.Combine(corpus, SafeName(t) + ".sql"), body);
                     wrote++;
                 }

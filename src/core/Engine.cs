@@ -209,7 +209,9 @@ public static class Engine
         // connected graph that still names undefined objects, or that skipped a file it could not
         // parse, is not a closure: it only looks like one because the missing part is not drawn yet.
         // modules whose text came back empty: known to exist, definition withheld. never closed.
-        var unresolved = Orchestrator.LoadUnresolved(dir).Where(n => !defined.ContainsKey(n)).OrderBy(x => x, StringComparer.Ordinal).ToList();
+        // the list is authoritative: absorb only adds a name that has no real body in the corpus and
+        // removes it when one arrives, so a file that happens to define the name does not clear it.
+        var unresolved = Orchestrator.LoadUnresolved(dir).OrderBy(x => x, StringComparer.Ordinal).ToList();
         int undefinedCount = frontierProcs.Concat(frontierTables).Concat(pending).Concat(unresolved).Distinct().Count();
         bool connected = components.Count <= 1 && degreeZero.Count == 0;
         bool closed = connected && undefinedCount == 0 && parseFail == 0;

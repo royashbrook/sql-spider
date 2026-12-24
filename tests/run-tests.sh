@@ -366,6 +366,78 @@ old=$(ls ${pat1%.csv}.sql 2>/dev/null | head -1)
 case " $(ls ${pat2%.csv}.sql 2>/dev/null | tr '\n' ' ')" in *" $old "*) fail "no file of the earlier round matches it";; *) ok "no file of the earlier round matches it";; esac
 check "the adapter lines name the current batch" "$out2" "run each ${pat2%.csv}.sql"
 
+echo "== absorb never touches a file it did not write =="
+# snap <dir>: checksum of every file in the folder. kept <dir> <before>: every file that was
+# there before is still there, byte for byte.
+snap() { (cd "$1" 2>/dev/null && for f in *; do [ -f "$f" ] && cksum "$f"; done) | LC_ALL=C sort; }
+kept() { local now; now=$(snap "$1"); while IFS= read -r line; do [ -z "$line" ] && continue; case "$now" in *"$line"*) ;; *) return 1;; esac; done <<< "$2"; return 0; }
+blankrow() { printf 'object_name,object_type,d00\nhidden,VIEW,\n' > "$1"; }
+realrow()  { printf 'object_name,object_type,d00\nhidden,VIEW,create view dbo.hidden as select 1 as id\n' > "$1"; }
+colsrow()  { printf 'table_name,column_name,ordinal,data_type,max_length,is_nullable\nhidden,id,1,int,,NO\n' > "$1"; }
+
+# a table file written by hand, then a pull that says the name is a view with no text
+d="$WORK/keep_hand"; mkdir -p "$d/corpus"; blankrow "$d/blank.csv"
+printf 'create proc dbo.p as select id from dbo.hidden;\n' > "$d/corpus/p.sql"
+printf 'create table [hidden] (id int primary key); -- written by hand\n' > "$d/corpus/hidden.sql"
+before=$(snap "$d/corpus")
+RUN absorb "$d/blank.csv" --corpus "$d/corpus" >/dev/null 2>&1
+kept "$d/corpus" "$before" && ok "a hand-written file survives an empty definition for its name" || fail "a hand-written file survives an empty definition for its name"
+[ -f "$d/corpus/_unresolved.json" ] && fail "and the name is not marked unresolved: the folder holds a definition for it" || ok "and the name is not marked unresolved: the folder holds a definition for it"
+
+# a real view already held, then an empty definition for it
+d="$WORK/keep_view"; mkdir -p "$d/corpus"; blankrow "$d/blank.csv"
+printf 'create proc dbo.p as select id from dbo.hidden;\n' > "$d/corpus/p.sql"
+printf 'create view dbo.hidden as select 1 as id;\n' > "$d/corpus/hidden.sql"
+before=$(snap "$d/corpus")
+RUN absorb "$d/blank.csv" --corpus "$d/corpus" >/dev/null 2>&1
+kept "$d/corpus" "$before" && ok "a real view already held survives an empty definition for its name" || fail "a real view already held survives an empty definition for its name"
+[ -f "$d/corpus/_unresolved.json" ] && fail "a name with a real body is never written to _unresolved.json" || ok "a name with a real body is never written to _unresolved.json"
+out=$(RUN extract "$d/corpus" 2>&1); rc=$?
+[ $rc -eq 0 ] && ok "and extract still reports closure for it" || fail "and extract still reports closure for it (got exit $rc)"
+
+# the two csv orders, with other files already in the folder
+for order in "blank cols" "cols blank"; do
+  d="$WORK/keep_${order// /_}"; mkdir -p "$d/corpus"; blankrow "$d/blank.csv"; colsrow "$d/cols.csv"; o=($order)
+  printf 'create proc dbo.p as select id from dbo.hidden;\n' > "$d/corpus/p.sql"
+  printf 'create table dbo.other (id int); -- mine\n' > "$d/corpus/other.sql"
+  before=$(snap "$d/corpus")
+  RUN absorb "$d/${o[0]}.csv" "$d/${o[1]}.csv" --corpus "$d/corpus" >/dev/null 2>&1
+  kept "$d/corpus" "$before" && ok "($order) every file that was there is unchanged" || fail "($order) every file that was there is unchanged"
+  [ -f "$d/corpus/hidden.sql" ] && fail "($order) and no table is made up" || ok "($order) and no table is made up"
+done
+
+# columns alone in one pull make a table; a LATER pull says the name is a view with no text.
+# the table is not ours to delete any more, but the name is unresolved and that decides.
+d="$WORK/keep_later"; mkdir -p "$d/corpus"; blankrow "$d/blank.csv"; colsrow "$d/cols.csv"; realrow "$d/real.csv"
+printf 'create proc dbo.p as select id from dbo.hidden;\n' > "$d/corpus/p.sql"
+RUN absorb "$d/cols.csv" --corpus "$d/corpus" >/dev/null 2>&1
+before=$(snap "$d/corpus")
+RUN absorb "$d/blank.csv" --corpus "$d/corpus" >/dev/null 2>&1
+kept "$d/corpus" "$before" && ok "a table made by an earlier pull is not deleted by a later empty definition" || fail "a table made by an earlier pull is not deleted by a later empty definition"
+check "but the name is recorded as unresolved" "$(cat "$d/corpus/_unresolved.json" 2>/dev/null)" '"hidden"'
+out=$(RUN extract "$d/corpus" 2>&1); rc=$?
+[ $rc -eq 2 ] && ok "and an unresolved name keeps extract at exit 2 even with a file for it" || fail "and an unresolved name keeps extract at exit 2 even with a file for it (got exit $rc)"
+check "extract lists it" "$out" "UNRESOLVED: 1 with an empty definition: hidden"
+RUN absorb "$d/real.csv" --corpus "$d/corpus" >/dev/null 2>&1
+out=$(RUN extract "$d/corpus" 2>&1); rc=$?
+[ $rc -eq 0 ] && ok "until a real body arrives and clears it" || fail "until a real body arrives and clears it (got exit $rc)"
+check "the real body replaced the made-up table" "$(cat "$d/corpus/hidden.sql")" "create view dbo.hidden"
+
+# columns for a name whose file is already there never rewrite it
+d="$WORK/keep_cols"; mkdir -p "$d/corpus"; colsrow "$d/cols.csv"
+printf 'create table [hidden] (id int primary key); -- written by hand\n' > "$d/corpus/hidden.sql"
+before=$(snap "$d/corpus")
+RUN absorb "$d/cols.csv" --corpus "$d/corpus" >/dev/null 2>&1
+kept "$d/corpus" "$before" && ok "columns never rewrite a table file that is already there" || fail "columns never rewrite a table file that is already there"
+
+# even a real definition from the database does not rewrite a file that is not a stand-in
+d="$WORK/keep_real"; mkdir -p "$d/corpus"; realrow "$d/real.csv"
+printf 'create table [hidden] (id int primary key); -- written by hand\n' > "$d/corpus/hidden.sql"
+before=$(snap "$d/corpus")
+out=$(RUN absorb "$d/real.csv" --corpus "$d/corpus" 2>&1)
+kept "$d/corpus" "$before" && ok "a pulled definition does not rewrite a file that was already there" || fail "a pulled definition does not rewrite a file that was already there"
+check "and absorb says it was not overwritten" "$out" "NOT overwritten: hidden"
+
 echo
 echo "== results: $PASS passed, $FAIL failed =="
 [ $FAIL -eq 0 ] || exit 1
