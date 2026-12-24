@@ -164,8 +164,9 @@ while [ $rounds -lt 8 ]; do
   rounds=$((rounds+1))
   out=$(RUN round "$SHOP/corpus" 2>&1); rc=$?
   case "$out" in *"frontier is EMPTY"*) break;; esac
-  answer "$SHOP/corpus/_next"
-  RUN absorb "$SHOP"/corpus/_next/*.csv --corpus "$SHOP/corpus" >/dev/null 2>&1
+  pat=$(printf '%s\n' "$out" | sed -n 's/.*sql-spider absorb \(.*\) --corpus.*/\1/p' | tail -1)   # the batch this round printed
+  for q in ${pat%.csv}.sql; do fake_db "$ROOT/tests/fixtures/shop" "$q" > "${q%.sql}.csv"; done
+  RUN absorb "$pat" --corpus "$SHOP/corpus" >/dev/null 2>&1
 done
 defined=$(sed -n '/"defined": \[/,/\]/p' "$SHOP/corpus/frontier.json" 2>/dev/null | grep -o '"[a-z_]*"' | tr -d '"' | grep -v '^defined$' | LC_ALL=C sort | paste -sd' ' -)
 want="audit_log customers order_items orders products suppliers trg_orders_ins usp_log usp_ship_order v_customer_names v_order_totals"
@@ -340,6 +341,30 @@ mkdir -p "$WORK/e2c"
 printf 'CREATE TABLE t (id INTEGER);\nFROB NICATE t;\n' > "$WORK/e2c/dump.sql"
 out=$(RUN extract "$WORK/e2c" "$WORK/e2c/g.json" "$WORK/e2c/f.json" --dialect sqlite 2>&1)
 check "the sqlite parser names its file too" "$out" "parse failed: 1 file: dump.sql"
+
+echo "== each round's files are a batch of their own =="
+# two rounds into the same _next/ folder, a second apart. the old files stay on disk; the
+# pattern the tool prints for the adapter and for absorb must match the current batch only.
+B="$WORK/batch"; mkdir -p "$B"
+RUN seed Orders "$B/stage" >/dev/null 2>&1
+answer "$B/stage"
+RUN absorb "$B"/stage/*.csv --corpus "$B/corpus" >/dev/null 2>&1
+out1=$(RUN round "$B/corpus" 2>&1)
+pat1=$(printf '%s\n' "$out1" | sed -n 's/.*sql-spider absorb \(.*\) --corpus.*/\1/p' | tail -1)
+check "round says how many query files it staged" "$out1" "staged 3 query files in this batch"
+for q in ${pat1%.csv}.sql; do fake_db "$ROOT/tests/fixtures/shop" "$q" > "${q%.sql}.csv"; done
+RUN absorb "$pat1" --corpus "$B/corpus" >/dev/null 2>&1
+sleep 1
+out2=$(RUN round "$B/corpus" 2>&1)
+pat2=$(printf '%s\n' "$out2" | sed -n 's/.*sql-spider absorb \(.*\) --corpus.*/\1/p' | tail -1)
+ondisk=$(ls "$B"/corpus/_next/*.sql 2>/dev/null | wc -l | tr -d ' ')
+matched=$(ls ${pat2%.csv}.sql 2>/dev/null | wc -l | tr -d ' ')
+[ "$ondisk" = "6" ] && ok "both rounds' query files are still on disk (6)" || fail "both rounds' query files are still on disk (got $ondisk)"
+[ "$matched" = "3" ] && ok "the printed pattern matches only the current round's 3" || fail "the printed pattern matches only the current round's 3 (matched $matched with '$pat2')"
+[ -n "$pat1" ] && [ "$pat1" != "$pat2" ] && ok "and differs from the previous round's pattern" || fail "and differs from the previous round's pattern ('$pat1' vs '$pat2')"
+old=$(ls ${pat1%.csv}.sql 2>/dev/null | head -1)
+case " $(ls ${pat2%.csv}.sql 2>/dev/null | tr '\n' ' ')" in *" $old "*) fail "no file of the earlier round matches it";; *) ok "no file of the earlier round matches it";; esac
+check "the adapter lines name the current batch" "$out2" "run each ${pat2%.csv}.sql"
 
 echo
 echo "== results: $PASS passed, $FAIL failed =="

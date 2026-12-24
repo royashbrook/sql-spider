@@ -130,12 +130,25 @@ public static class Orchestrator
         "order by\n" +
         "  o.name\n";
 
-    static string Stamp() => DateTime.Now.ToString("yyyyMMddHHmmss");
+    // every invocation stages ONE batch, and every file of it carries the same id. the id is a
+    // timestamp that no file already in the folder starts with, so `<id>-*.sql` and `<id>-*.csv`
+    // match this batch and nothing older. earlier batches stay on disk untouched; a bare `*.sql`
+    // over a reused folder used to pick up every query of every earlier round and run it again.
+    static string? _batch;
+    static string Batch(string outdir)
+    {
+        if (_batch != null) return _batch;
+        var t = DateTime.Now;
+        while (Directory.Exists(outdir) && Directory.GetFiles(outdir, t.ToString("yyyyMMddHHmmss") + "-*").Length > 0) t = t.AddSeconds(1);
+        return _batch = t.ToString("yyyyMMddHHmmss");
+    }
+    // the glob for the batch just staged in outdir: ext is "sql" (the queries) or "csv" (their results)
+    public static string BatchPattern(string outdir, string ext) => Path.Combine(outdir, $"{Batch(outdir)}-*.{ext}");
 
     static void Emit(string outdir, string purpose, string sql, string note, List<string> written)
     {
         Directory.CreateDirectory(outdir);
-        var path = Path.Combine(outdir, $"{Stamp()}-{purpose}.sql");
+        var path = Path.Combine(outdir, $"{Batch(outdir)}-{purpose}.sql");
         File.WriteAllText(path, sql);
         written.Add(path);
         Console.WriteLine($"  wrote {path}   ({note})");
@@ -143,7 +156,9 @@ public static class Orchestrator
 
     static void RunInstruction(List<string> written, string outdir)
     {
-        Console.WriteLine("\n# next: run each query against your database, save the result as CSV into the outdir.");
+        Console.WriteLine($"\nstaged {written.Count} query file{(written.Count == 1 ? "" : "s")} in this batch: {BatchPattern(outdir, "sql")}");
+        Console.WriteLine("# next: run each of THOSE against your database, save the result as CSV next to it.");
+        Console.WriteLine("# older files in the same folder belong to earlier batches: leave them, do not run them again.");
         Console.WriteLine("# use sqlcmd, Invoke-Sqlcmd, or your own read-only adapter -- the tool never connects itself.");
         Console.WriteLine("# example shape (adapt to your adapter):");
         foreach (var p in written)
@@ -152,7 +167,7 @@ public static class Orchestrator
             Console.WriteLine($"#   <your-adapter>  --query {p}  --out {csv}");
         }
         Console.WriteLine("\n# then fold the CSVs back in:");
-        Console.WriteLine($"#   sql-spider absorb {Path.Combine(outdir, "*.csv")} --corpus <corpus-dir>");
+        Console.WriteLine($"#   sql-spider absorb {BatchPattern(outdir, "csv")} --corpus <corpus-dir>");
     }
 
     // objects are matched by bare name everywhere (the catalog queries compare o.name), so a root

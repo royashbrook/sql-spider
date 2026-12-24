@@ -124,7 +124,8 @@ or one reviewable round at a time:
         }
         Orchestrator.Generate(new[] { frontPath, nextDir });
         Console.WriteLine($"frontier: {procs} procs + {tables} tables + {pending} pending from the seed still to pull -> queries staged in {nextDir}/");
-        Console.WriteLine($"next: run those against your db, then  sql-spider absorb {nextDir}/*.csv --corpus {corpus}");
+        Console.WriteLine($"next: run each {Orchestrator.BatchPattern(nextDir, "sql")} against your db (this round's files only), then");
+        Console.WriteLine($"      sql-spider absorb {Orchestrator.BatchPattern(nextDir, "csv")} --corpus {corpus}");
         Console.WriteLine($"      then  sql-spider round {corpus}  again.");
         return 0;
     }
