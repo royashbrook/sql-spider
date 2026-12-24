@@ -85,6 +85,7 @@ public sealed class TSqlExtractor : IDialectExtractor
                 c.Writes.AddRange(v.Writes);
                 c.Calls.AddRange(v.Calls);
                 c.Funcs.AddRange(v.Funcs);
+                c.External.AddRange(v.External);
                 ff.Containers.Add(c);
 
                 var cv = new ColumnVisitor(); node.Accept(cv);
@@ -156,6 +157,19 @@ class DepVisitor : TSqlFragmentVisitor
     public HashSet<string> Calls = new();
     public HashSet<string> Funcs = new();               // user-defined function calls (scalar in expressions + TVF in FROM)
     readonly HashSet<string> drop = new();              // cte names + derived-table aliases
+    // a schema-qualified name (dbo.orders) can only be a real object, never a CTE or a derived-table
+    // alias. `with orders as (select * from dbo.orders)` used to drop the real table with the CTE.
+    readonly HashSet<string> qualified = new();
+    // a name with a database part (archive_db.dbo.orders) lives in ANOTHER database. it is kept under
+    // its full name as an external node: drawing it as the local `orders` made a false local edge.
+    public HashSet<string> External = new();
+    string? Ext(SchemaObjectName? s)
+    {
+        if (s?.DatabaseIdentifier == null) return null;
+        var full = string.Join(".", s.Identifiers.Select(i => i.Value)).ToLowerInvariant();
+        External.Add(full);
+        return full;
+    }
     readonly Dictionary<string, string> alias = new();  // alias -> base table
     readonly List<string> rawReads = new(), rawWrites = new();
     readonly string self;
@@ -163,7 +177,16 @@ class DepVisitor : TSqlFragmentVisitor
     static string? L(SchemaObjectName? s) => s == null ? null : (s.BaseIdentifier?.Value ?? s.Identifiers[s.Identifiers.Count - 1].Value)?.ToLowerInvariant();
     public override void Visit(CommonTableExpression n) { if (n.ExpressionName != null) drop.Add(n.ExpressionName.Value.ToLowerInvariant()); }
     public override void Visit(QueryDerivedTable n)     { if (n.Alias != null) drop.Add(n.Alias.Value.ToLowerInvariant()); }
-    public override void Visit(NamedTableReference n)   { var t = L(n.SchemaObject); if (t == null) return; if (n.Alias != null) alias[n.Alias.Value.ToLowerInvariant()] = t; rawReads.Add(t); }
+    public override void Visit(NamedTableReference n)
+    {
+        // sys.objects, information_schema.columns: the server's own catalog, never a user object.
+        // read as a table it sat on the frontier forever, because no pull can return its definition.
+        if (n.SchemaObject?.SchemaIdentifier?.Value.ToLowerInvariant() is "sys" or "information_schema") return;
+        var t = Ext(n.SchemaObject) ?? L(n.SchemaObject); if (t == null) return;
+        if (n.Alias != null) alias[n.Alias.Value.ToLowerInvariant()] = t;
+        if (n.SchemaObject.SchemaIdentifier != null) qualified.Add(t);
+        rawReads.Add(t);
+    }
     public override void Visit(InsertStatement n) { T(n.InsertSpecification?.Target); }
     public override void Visit(UpdateStatement n) { T(n.UpdateSpecification?.Target); }
     public override void Visit(DeleteStatement n) { T(n.DeleteSpecification?.Target); }
@@ -211,10 +234,11 @@ class DepVisitor : TSqlFragmentVisitor
         var fn = L(n.SchemaObject);
         if (fn != null && fn != self) Funcs.Add(fn);
     }
-    void T(TableReference? tr) { if (tr is NamedTableReference ntr) { var t = L(ntr.SchemaObject); if (t != null) rawWrites.Add(t); } }
+    void T(TableReference? tr) { if (tr is NamedTableReference ntr) { var t = Ext(ntr.SchemaObject) ?? L(ntr.SchemaObject); if (t != null) rawWrites.Add(t); } }
     string Resolve(string t) => alias.TryGetValue(t, out var b) ? b : t;
-    public IEnumerable<string> Reads  => rawReads.Select(Resolve).Where(t => t != self && !drop.Contains(t)).Distinct();
-    public IEnumerable<string> Writes => rawWrites.Select(Resolve).Where(t => t != self && !drop.Contains(t)).Distinct();
+    bool Real(string t) => t != self && !External.Contains(t) && (!drop.Contains(t) || qualified.Contains(t));
+    public IEnumerable<string> Reads  => rawReads.Select(Resolve).Where(Real).Distinct();
+    public IEnumerable<string> Writes => rawWrites.Select(Resolve).Where(Real).Distinct();
 }
 
 // declared foreign keys, owner-aware: both `create table` (inline `col .. references T` + table-level

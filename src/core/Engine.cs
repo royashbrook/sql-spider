@@ -101,6 +101,9 @@ public static class Engine
                 foreach (var t in c.Writes) { if (Noise(t)) continue; AddNode(t, t, "table", fname);    edges.Add((container, t, "writes", fname)); }
                 foreach (var p in c.Calls)  { if (Noise(p)) continue; AddNode(p, p, "proc", fname);     edges.Add((container, p, "calls", fname)); }
                 foreach (var fn in c.Funcs) { if (Noise(fn)) continue; AddNode(fn, fn, "function", fname); edges.Add((container, fn, "calls", fname)); }
+                // another database's object: a real boundary edge, drawn under its full name. its kind
+                // is "external", which the frontier skips -- this database's catalog cannot define it.
+                foreach (var x in c.External) { AddNode(x, x, "external", fname); edges.Add((container, x, "references", fname)); }
             }
 
             // column usages -> weight + join-key index (real-table-scoped by the dialect already)

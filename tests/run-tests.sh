@@ -221,6 +221,20 @@ printf 'object_name,object_type,d00\nsecret_proc,SQL_STORED_PROCEDURE,\nokproc,S
 out=$(RUN absorb "$WORK/blank/defs.csv" --corpus "$WORK/blank/corpus" 2>&1)
 check "a definition that comes back empty is named" "$out" "EMPTY definition, skipped: secret_proc"
 
+echo "== names that are not local objects (t-sql) =="
+mkdir -p "$WORK/cte"
+printf 'create procedure dbo.p as begin with orders as (select * from dbo.orders where id > 1) select * from orders; select * from (select * from dbo.customers) customers; end\n' > "$WORK/cte/p.sql"
+RUN extract "$WORK/cte" "$WORK/cte/g.json" "$WORK/cte/f.json" >/dev/null 2>&1
+front=$(tr -d ' \n' < "$WORK/cte/f.json")
+check "a CTE or derived table named like its source keeps the real read" "$front" '"frontier_tables":["customers","orders"]'
+mkdir -p "$WORK/xdb"
+printf 'create table dbo.orders (id int);\ngo\ncreate table dbo.t (id int);\ngo\ncreate procedure dbo.p as begin select * from dbo.t; select * from archive_db.dbo.orders; select name from sys.objects; end\n' > "$WORK/xdb/x.sql"
+RUN extract "$WORK/xdb" "$WORK/xdb/g.json" "$WORK/xdb/f.json" >/dev/null 2>&1
+graph=$(cat "$WORK/xdb/g.json")
+check "another database's table is drawn under its full name" "$graph" '"source":"p","target":"archive_db.dbo.orders"'
+case "$graph" in *'"source":"p","target":"orders"'*) fail "no false edge to the local table of the same name";; *) ok "no false edge to the local table of the same name";; esac
+check "neither it nor sys.objects lands on the frontier" "$(tr -d ' \n' < "$WORK/xdb/f.json")" '"frontier_procs":[],"frontier_tables":[]'
+
 echo
 echo "== results: $PASS passed, $FAIL failed =="
 [ $FAIL -eq 0 ] || exit 1
