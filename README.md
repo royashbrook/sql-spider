@@ -261,7 +261,12 @@ dotnet run -- viz      <graph.json> [out.html]
 - **reverse**: from a referencers CSV, pull the module definitions of objects that reference
   the given roots (one level of reverse dependency). `--max n` takes only the first `n`.
 - **absorb**: fold pulled CSVs back into the corpus as `.sql` (module defs are reassembled
-  from chunked columns; table schemas are synthesized into `create table` DDL).
+  from chunked columns; table schemas are synthesized into `create table` DDL). It never deletes
+  a `.sql` file and never rewrites one that is already in the corpus: a name that already has a
+  file keeps it, and `absorb` says so. The one exception is its own stand-in table (first line
+  `-- built by sql-spider from the column catalog`), which a real definition for the same name
+  replaces. Pulled foreign keys are appended to the owning table's file as `alter table` lines.
+  To take a fresh definition for a name, delete its file first.
 - **viz**: render an extracted `graph.json` to one self-contained interactive HTML file
   (force-directed, draggable, nodes colored by kind, edge relations on hover). See below.
 
@@ -334,7 +339,9 @@ dotnet run -- absorb   stage/*.csv --corpus corpus/
   `VIEW DEFINITION` (or membership that implies it) on the objects. Without it definitions come
   back empty or not at all. `absorb` names the empty ones and records them in `_unresolved.json`;
   `extract` lists them as UNRESOLVED and will not report closure until a real definition arrives.
-  Their columns are never used to make up a table in their place.
+  Their columns are never used to make up a table in their place. A name is only listed when the
+  corpus holds no real definition for it; once listed, it keeps `extract` at exit 2 until a real
+  definition is absorbed.
 - **SQLite views and triggers are read more loosely.** Triggers go through a small regex, and a
   view's read of a table inside a derived table (`from (select ... from t) q`) is missed.
 
