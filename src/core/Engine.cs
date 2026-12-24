@@ -214,7 +214,9 @@ public static class Engine
         var unresolved = Orchestrator.LoadUnresolved(dir).OrderBy(x => x, StringComparer.Ordinal).ToList();
         int undefinedCount = frontierProcs.Concat(frontierTables).Concat(pending).Concat(unresolved).Distinct().Count();
         bool connected = components.Count <= 1 && degreeZero.Count == 0;
-        bool closed = connected && undefinedCount == 0 && parseFail == 0;
+        // definitions on disk that differ from what a pull brought back and were left alone
+        var stale = Orchestrator.LoadStale(dir).OrderBy(x => x, StringComparer.Ordinal).ToList();
+        bool closed = connected && undefinedCount == 0 && parseFail == 0 && stale.Count == 0;
 
         // ---- frontier.json ----
         var frontier = new Dictionary<string, object>
@@ -224,6 +226,7 @@ public static class Engine
             ["frontier_tables"] = frontierTables,
             ["frontier_pending"] = pending,
             ["unresolved"] = unresolved,
+            ["stale"] = stale,
             ["stats"] = new Dictionary<string, object>
             {
                 ["nodes"] = jnodes.Count, ["object_nodes"] = nodes.Count, ["edges"] = jlinks.Count, ["object_edges"] = edgeSet.Count,
@@ -289,6 +292,8 @@ public static class Engine
             Console.WriteLine($"    open frontier: {undefinedCount} names referenced but not defined ({frontierProcs.Count} procs, {frontierTables.Count} tables, {pending.Count} pending from the seed, {unresolved.Count} with an empty definition). the graph is not whole until they are pulled.");
         if (parseFail > 0)
             Console.WriteLine($"    parse failed: {failedFiles.Count} file{(failedFiles.Count == 1 ? "" : "s")}: {string.Join(", ", failedFiles.Take(20))}{(failedFiles.Count > 20 ? " ..." : "")}. whatever they reference is missing from the graph.");
+        if (stale.Count > 0)
+            Console.WriteLine("    " + Orchestrator.StaleLine(stale));
         if (degreeZero.Count > 0)
             Console.WriteLine($"    degree-0 (isolated) nodes: {string.Join(", ", degreeZero.Take(20))}{(degreeZero.Count > 20 ? " ..." : "")}");
         if (components.Count > 1)
@@ -297,7 +302,8 @@ public static class Engine
             foreach (var c in components.Take(10))
                 Console.WriteLine($"      [{c.Count} nodes] {string.Join(", ", c.OrderBy(x => x).Take(8))}{(c.Count > 8 ? " ..." : "")}");
         }
-        Console.WriteLine("  -> pull the missing definitions (generate/reverse) and re-extract until this passes.");
+        if (undefinedCount > 0 || !connected)
+            Console.WriteLine("  -> pull the missing definitions (generate/reverse) and re-extract until this passes.");
         return 2;   // nonzero so the closure check can gate a build / CI step
     }
 

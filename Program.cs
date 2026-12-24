@@ -61,7 +61,7 @@ usage:
   sql-spider seed     <root-object> <outdir>
   sql-spider generate <frontier.json> <outdir>
   sql-spider reverse  <referencers.csv> <outdir> [--roots a b ...]
-  sql-spider absorb   <csv> [csv ...] --corpus <dir>
+  sql-spider absorb   <csv> [csv ...] --corpus <dir> [--replace]
   sql-spider viz      <graph.json> [out.html]
 
 the loop (one pass):

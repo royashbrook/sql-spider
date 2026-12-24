@@ -225,6 +225,23 @@ public static class Orchestrator
 
     static string ReferencersPath(string corpus) => Path.Combine(corpus, "_referencers.json");
     static string UnresolvedPath(string corpus) => Path.Combine(corpus, "_unresolved.json");
+    static string StalePath(string corpus) => Path.Combine(corpus, "_stale.json");
+
+    public static List<string> LoadStale(string corpus)
+    {
+        var p = StalePath(corpus);
+        if (!File.Exists(p)) return new();
+        try { return JsonSerializer.Deserialize<List<string>>(File.ReadAllText(p)) ?? new(); }
+        catch (JsonException e) { throw BadState(p, e); }
+    }
+
+    // the one line both absorb and extract print for it, so the condition reads the same everywhere
+    public static string StaleLine(IReadOnlyCollection<string> names) =>
+        $"stale: {names.Count} {(names.Count == 1 ? "definition differs" : "definitions differ")} from what was pulled; rerun absorb with --replace to take them: " +
+        string.Join(", ", names.Take(20)) + (names.Count > 20 ? " ..." : "");
+
+    // a CSV round trip can turn CRLF into LF or back. that is not a change. nothing else is ignored.
+    static bool SameText(string a, string b) => a.Replace("\r\n", "\n").Replace('\r', '\n') == b.Replace("\r\n", "\n").Replace('\r', '\n');
 
     // the first line of every table absorb builds from column rows. it says the file is a stand-in,
     // not the object's own definition, and it is the ONLY kind of file a real definition may replace.
@@ -319,13 +336,15 @@ public static class Orchestrator
     public static int Absorb(string[] args)
     {
         string? corpus = null;
+        bool replace = false;   // --replace: a pulled definition that differs from the file on disk takes its place
         var csvs = new List<string>();
         for (int i = 0; i < args.Length; i++)
         {
             if (args[i] == "--corpus" && i + 1 < args.Length) corpus = args[++i];
+            else if (args[i] == "--replace") replace = true;
             else csvs.Add(args[i]);
         }
-        if (corpus == null) throw new CliError("usage: absorb <csv> [csv ...] --corpus <dir>");
+        if (corpus == null) throw new CliError("usage: absorb <csv> [csv ...] --corpus <dir> [--replace]");
         if (csvs.Count == 0) throw new CliError("absorb: no CSV files given");
         Directory.CreateDirectory(corpus);
 
@@ -337,6 +356,10 @@ public static class Orchestrator
         // names the module catalog knows (a view, proc, function or trigger) whose text came back
         // empty. they stay here until a real body arrives, and nothing else may stand in for them.
         var unresolved = new SortedSet<string>(LoadUnresolved(corpus), StringComparer.Ordinal);
+        // names whose file on disk differs from the definition a pull brought back and was left
+        // alone. the corpus is out of date for them until absorb is run again with --replace.
+        var stale = new SortedSet<string>(LoadStale(corpus), StringComparer.Ordinal);
+        int replaced = 0;
 
         // windows shells don't expand globs for native exes, so  arrives as a
         // literal string; expand it in-process so the documented command works everywhere.
@@ -376,7 +399,7 @@ public static class Orchestrator
             if (IsModules(hdr))   // chunked module defs
             {
                 int n = 0;
-                var blank = new List<string>(); var heldBlank = new List<string>(); var keptOver = new List<string>();
+                var blank = new List<string>(); var heldBlank = new List<string>(); var keptOver = new List<string>(); var swapped = new List<string>();
                 foreach (var r in rows)
                 {
                     var name = (r.GetValueOrDefault("object_name") ?? "").Trim().ToLowerInvariant();
@@ -398,9 +421,14 @@ public static class Orchestrator
                     unresolved.Remove(name);
                     if (held)
                     {
-                        // a file that is not absorb's own placeholder is never rewritten, not even
-                        // with the database's text: it may be edited by hand.
-                        if (File.ReadAllText(file) != body) keptOver.Add(name);
+                        noted++;
+                        // same text (line endings aside): nothing to do and nothing to say.
+                        if (SameText(File.ReadAllText(file), body)) { stale.Remove(name); continue; }
+                        // different text: the file may be edited by hand, so it is only replaced
+                        // when asked to. left alone, the name is stale and the run is not clean.
+                        if (!replace) { keptOver.Add(name); stale.Add(name); continue; }
+                        File.WriteAllText(file, body);
+                        swapped.Add(name); stale.Remove(name); replaced++;
                         continue;
                     }
                     File.WriteAllText(file, body);
@@ -415,7 +443,9 @@ public static class Orchestrator
                 if (heldBlank.Count > 0)
                     Console.WriteLine($"  {path}: {heldBlank.Count} came back with an EMPTY definition but already have one in {corpus}, left as they are: {string.Join(", ", heldBlank)}");
                 if (keptOver.Count > 0)
-                    Console.WriteLine($"  {path}: {keptOver.Count} already have a different definition in {corpus}, NOT overwritten: {string.Join(", ", keptOver)}  (delete the file to take the pulled one)");
+                    Console.WriteLine($"  {path}: {keptOver.Count} differ from the file already there, left alone: {string.Join(", ", keptOver)}");
+                if (swapped.Count > 0)
+                    Console.WriteLine($"  {path}: replaced {swapped.Count} definitions that differed: {string.Join(", ", swapped)}");
             }
             else if (hdr.Contains("table_name") && hdr.Contains("column_name"))    // table schema -> synth create table
             {
@@ -488,9 +518,14 @@ public static class Orchestrator
         int fks = MaterializeFks(corpus, fkParked);
         if (unresolved.Count > 0) File.WriteAllText(UnresolvedPath(corpus), JsonSerializer.Serialize(unresolved, new JsonSerializerOptions { WriteIndented = true }));
         else if (File.Exists(UnresolvedPath(corpus))) File.Delete(UnresolvedPath(corpus));
-        Console.WriteLine($"absorbed -> {wrote} new .sql files in {corpus}, {fks} foreign keys added to tables already there");
+        if (stale.Count > 0) File.WriteAllText(StalePath(corpus), JsonSerializer.Serialize(stale, new JsonSerializerOptions { WriteIndented = true }));
+        else if (File.Exists(StalePath(corpus))) File.Delete(StalePath(corpus));
+        Console.WriteLine($"absorbed -> {wrote} new .sql files in {corpus}, {replaced} replaced, {fks} foreign keys added to tables already there");
         // a pull that brings back only foreign keys, or only names to pull next, did its job.
         if (wrote == 0 && fks == 0 && noted == 0) { Console.Error.WriteLine("absorb: nothing absorbed -- check the CSV paths/contents"); return 1; }
+        // files left alone although the database has different text: not an error, not clean either.
+        // same exit code and the same line extract uses, so a stale corpus cannot pass as done.
+        if (stale.Count > 0) { Console.WriteLine("exit 2 (a verdict, not a crash): " + StaleLine(stale)); return 2; }
         return 0;
     }
 

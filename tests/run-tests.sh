@@ -436,7 +436,42 @@ printf 'create table [hidden] (id int primary key); -- written by hand\n' > "$d/
 before=$(snap "$d/corpus")
 out=$(RUN absorb "$d/real.csv" --corpus "$d/corpus" 2>&1)
 kept "$d/corpus" "$before" && ok "a pulled definition does not rewrite a file that was already there" || fail "a pulled definition does not rewrite a file that was already there"
-check "and absorb says it was not overwritten" "$out" "NOT overwritten: hidden"
+check "and absorb says it differs and was left alone" "$out" "1 differ from the file already there, left alone: hidden"
+
+echo "== a changed definition is replaced only with --replace =="
+# five procs already on disk. the pull brings all five again: p1..p3 unchanged (p2's file has
+# CRLF line ends, the pull has LF), p4 and p5 changed by one character.
+mkrefresh() { # mkrefresh <dir>
+  mkdir -p "$1/corpus"
+  printf 'create table dbo.t (id int);\n' > "$1/corpus/t.sql"
+  for i in 1 3 4 5; do printf 'create procedure dbo.p%s as\nselect id from dbo.t where id = 1' $i > "$1/corpus/p$i.sql"; done
+  printf 'create procedure dbo.p2 as\r\nselect id from dbo.t where id = 1' > "$1/corpus/p2.sql"
+  { printf 'object_name,object_type,d00\n'
+    for i in 1 2 3; do printf 'p%s,SQL_STORED_PROCEDURE,"create procedure dbo.p%s as\nselect id from dbo.t where id = 1"\n' $i $i; done
+    for i in 4 5; do printf 'p%s,SQL_STORED_PROCEDURE,"create procedure dbo.p%s as\nselect id from dbo.t where id = 2"\n' $i $i; done
+  } > "$1/defs.csv"
+}
+d="$WORK/refresh"; mkrefresh "$d"
+before=$(snap "$d/corpus")
+out=$(RUN absorb "$d/defs.csv" --corpus "$d/corpus" 2>&1); rc=$?
+kept "$d/corpus" "$before" && ok "without --replace no file on disk changes" || fail "without --replace no file on disk changes"
+check "the names that differ are listed with a count" "$out" "2 differ from the file already there, left alone: p4, p5"
+case "$out" in *p1*|*p2*|*p3*) fail "an unchanged definition is not mentioned (CRLF and LF are the same text)";; *) ok "an unchanged definition is not mentioned (CRLF and LF are the same text)";; esac
+check "absorb prints the stale verdict" "$out" "stale: 2 definitions differ from what was pulled; rerun absorb with --replace to take them"
+[ $rc -eq 2 ] && ok "and exits 2" || fail "and exits 2 (got $rc)"
+out=$(RUN extract "$d/corpus" 2>&1); rc=$?
+[ $rc -eq 2 ] && ok "a later extract still knows and exits 2" || fail "a later extract still knows and exits 2 (got $rc)"
+check "with stale as its own named condition" "$out" "stale: 2 definitions differ from what was pulled; rerun absorb with --replace to take them: p4, p5"
+case "$out" in *"open frontier:"*|*"parse failed:"*) fail "and no other condition is blamed";; *) ok "and no other condition is blamed";; esac
+p2before=$(cksum < "$d/corpus/p2.sql")
+out=$(RUN absorb "$d/defs.csv" --corpus "$d/corpus" --replace 2>&1); rc=$?
+check "--replace says how many were replaced" "$out" "replaced 2 definitions that differed: p4, p5"
+[ $rc -eq 0 ] && ok "and exits 0" || fail "and exits 0 (got $rc)"
+check "the changed body is on disk" "$(cat "$d/corpus/p4.sql")" "where id = 2"
+[ "$(cksum < "$d/corpus/p2.sql")" = "$p2before" ] && ok "an unchanged file is not rewritten even with --replace" || fail "an unchanged file is not rewritten even with --replace"
+out=$(RUN extract "$d/corpus" 2>&1); rc=$?
+[ $rc -eq 0 ] && ok "extract is clean again" || fail "extract is clean again (got $rc)"
+case "$out" in *"stale:"*) fail "and no longer reports stale";; *) ok "and no longer reports stale";; esac
 
 echo
 echo "== results: $PASS passed, $FAIL failed =="
