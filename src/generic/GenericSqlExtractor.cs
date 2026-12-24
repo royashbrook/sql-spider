@@ -82,7 +82,10 @@ public sealed class GenericSqlExtractor : IDialectExtractor
                 if (Regex.IsMatch(text, @"^\s*create\s+(temp(orary)?\s+)?trigger", RegexOptions.IgnoreCase))
                     triggerChunks.Add(text);     // library can't parse SQLite triggers -> regex fallback
                 else
+                {
                     result.ParseFail++;          // genuinely unparseable statement
+                    result.ParseFailFiles.Add(ff.File);
+                }
             }
         }
         return ok;

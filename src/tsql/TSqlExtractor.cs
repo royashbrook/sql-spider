@@ -50,7 +50,7 @@ public sealed class TSqlExtractor : IDialectExtractor
                 var f80 = new TSql80Parser(false).Parse(new StringReader(sql), out var e80);
                 if (e80.Count < errs.Count) { frag = f80; errs = e80; }
             }
-            if (errs.Count > 0) result.ParseFail++;
+            if (errs.Count > 0) { result.ParseFail++; result.ParseFailFiles.Add(fname); }
             if (frag == null) { result.Files.Add(ff); continue; }
 
             // A single .sql file can define MANY objects (a schema install script, a migration, etc).

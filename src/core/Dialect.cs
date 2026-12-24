@@ -59,6 +59,7 @@ public sealed class CorpusFacts
     public HashSet<string> RealTables = new();   // names we have CREATE TABLE DDL for
     public HashSet<string> CteNames   = new();   // named CTEs (legit subquery sources)
     public int ParseFail;                        // files still erroring after any dialect fallback
+    public List<string> ParseFailFiles = new();  // which files those were, so the verdict can name them
 }
 
 // the dialect seam. given the corpus's *.sql files (already discovered + ordered by

@@ -187,7 +187,7 @@ mkdir -p "$WORK/pf"
 printf 'create table dbo.a (id int);\ngo\ncreate procedure dbo.p as select * frm dbo.a a a a;\n' > "$WORK/pf/x.sql"
 printf 'create view dbo.v as select * from dbo.a;\n' > "$WORK/pf/v.sql"
 out=$(RUN extract "$WORK/pf" "$WORK/pf/g.json" "$WORK/pf/f.json" 2>&1); rc=$?
-check "a file that does not parse fails the closure" "$out" "1 files did not parse cleanly"
+check "a file that does not parse fails the closure" "$out" "parse failed: 1 file: x.sql"
 [ $rc -eq 2 ] && ok "a parse failure exits 2" || fail "a parse failure exits 2 (got $rc)"
 
 echo "== views are not tables =="
@@ -322,6 +322,24 @@ mkdir -p "$WORK/al4"
 printf 'create table dbo.localtab (id int);\ngo\ncreate procedure dbo.p as begin with c as (select id from dbo.localtab) select * from c join (select id from dbo.localtab) d on d.id = c.id; end\n' > "$WORK/al4/x.sql"
 out=$(RUN extract "$WORK/al4" "$WORK/al4/g.json" "$WORK/al4/f.json" 2>&1)
 check "a CTE and a derived table are still not tables in their own statement" "$out" "FRONTIER: 0 undefined procs, 0 undefined tables"
+
+echo "== exit 2 says which condition failed =="
+out=$(RUN extract "$ROOT/examples/adventureworks/step1-seed" "$WORK/e2a.json" "$WORK/e2af.json" 2>&1); rc=$?
+[ $rc -eq 2 ] && ok "an open frontier exits 2" || fail "an open frontier exits 2 (got $rc)"
+check "and says it is the closure verdict, not a crash" "$out" "exit 2: the closure check did not pass (a verdict, not a crash)"
+check "and names the condition with its count" "$out" "open frontier: 7 names referenced but not defined (0 procs, 7 tables"
+case "$out" in *"parse failed:"*) fail "and does not blame a parse";; *) ok "and does not blame a parse";; esac
+mkdir -p "$WORK/e2b"
+printf 'create table dbo.a (id int);\ngo\ncreate view dbo.v as select * from dbo.a;\n' > "$WORK/e2b/good.sql"
+printf 'create procedure dbo.p as select * frm dbo.a a a a;\n' > "$WORK/e2b/broken_proc.sql"
+out=$(RUN extract "$WORK/e2b" "$WORK/e2b/g.json" "$WORK/e2b/f.json" 2>&1); rc=$?
+[ $rc -eq 2 ] && ok "a failed parse exits 2" || fail "a failed parse exits 2 (got $rc)"
+check "and names the file that did not parse" "$out" "parse failed: 1 file: broken_proc.sql"
+case "$out" in *"open frontier:"*) fail "and does not blame the frontier";; *) ok "and does not blame the frontier";; esac
+mkdir -p "$WORK/e2c"
+printf 'CREATE TABLE t (id INTEGER);\nFROB NICATE t;\n' > "$WORK/e2c/dump.sql"
+out=$(RUN extract "$WORK/e2c" "$WORK/e2c/g.json" "$WORK/e2c/f.json" --dialect sqlite 2>&1)
+check "the sqlite parser names its file too" "$out" "parse failed: 1 file: dump.sql"
 
 echo
 echo "== results: $PASS passed, $FAIL failed =="

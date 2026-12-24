@@ -59,6 +59,7 @@ public static class Engine
         var colTables  = new Dictionary<string, HashSet<string>>();     // col -> set of tables using it
         var lineage    = new List<(string srcTbl, string srcCol, string tgtTbl, string tgtCol)>(); // col-to-col flow (update set)
         int parseFail  = facts.ParseFail;                              // files still erroring after the dialect's own fallback
+        var failedFiles = facts.ParseFailFiles.Distinct().OrderBy(x => x, StringComparer.Ordinal).ToList();
         var realTables = facts.RealTables;                             // tables we have create-table DDL for (dialect-resolved)
         var cteNames   = facts.CteNames;                              // named CTEs = legit subquery sources
 
@@ -281,10 +282,11 @@ public static class Engine
             return 0;
         }
         Console.WriteLine("  FAIL: closure is NOT complete.");
+        Console.WriteLine("  exit 2: the closure check did not pass (a verdict, not a crash). every reason is listed here:");
         if (undefinedCount > 0)
-            Console.WriteLine($"    {undefinedCount} referenced objects are still undefined (the frontier above): the graph is not whole until they are pulled.");
+            Console.WriteLine($"    open frontier: {undefinedCount} names referenced but not defined ({frontierProcs.Count} procs, {frontierTables.Count} tables, {pending.Count} pending from the seed, {unresolved.Count} with an empty definition). the graph is not whole until they are pulled.");
         if (parseFail > 0)
-            Console.WriteLine($"    {parseFail} files did not parse cleanly: whatever they reference is missing from the graph.");
+            Console.WriteLine($"    parse failed: {failedFiles.Count} file{(failedFiles.Count == 1 ? "" : "s")}: {string.Join(", ", failedFiles.Take(20))}{(failedFiles.Count > 20 ? " ..." : "")}. whatever they reference is missing from the graph.");
         if (degreeZero.Count > 0)
             Console.WriteLine($"    degree-0 (isolated) nodes: {string.Join(", ", degreeZero.Take(20))}{(degreeZero.Count > 20 ? " ..." : "")}");
         if (components.Count > 1)
