@@ -85,9 +85,11 @@ closure around your seed, within the [known limits](#known-limits).
 
 Exit 2 is that verdict and nothing else. The output says so and lists each reason on its own
 line: `open frontier: N names referenced but not defined (...)` with the count split by kind, or
-`parse failed: 1 file: name.sql`. If you keep a frontier open on purpose, exit 2 with only the
+`parse failed: 1 file: name.sql`, or `stale: N definitions differ from what was pulled`. If you
+keep a frontier open on purpose, exit 2 with only the
 `open frontier` line is your expected result. Exit 1 is an error: a bad argument, an empty
-corpus folder, or a state file (`_referencers.json`, `_fk_edges.json`, `_unresolved.json`) that
+corpus folder, or a state file (`_referencers.json`, `_fk_edges.json`, `_unresolved.json`,
+`_stale.json`) that
 no longer parses. A broken state file is never read as empty.
 
 ## Dialects
@@ -245,7 +247,7 @@ dotnet run -- seed     <root-object> <outdir>
 dotnet run -- round    <corpus-dir> [--dialect tsql|sqlite]
 dotnet run -- generate <frontier.json> <outdir>
 dotnet run -- reverse  <referencers.csv> <outdir> [--roots a b ...] [--max n]
-dotnet run -- absorb   <csv> [csv ...] --corpus <dir>
+dotnet run -- absorb   <csv> [csv ...] --corpus <dir> [--replace]
 dotnet run -- viz      <graph.json> [out.html]
 ```
 
@@ -261,12 +263,21 @@ dotnet run -- viz      <graph.json> [out.html]
 - **reverse**: from a referencers CSV, pull the module definitions of objects that reference
   the given roots (one level of reverse dependency). `--max n` takes only the first `n`.
 - **absorb**: fold pulled CSVs back into the corpus as `.sql` (module defs are reassembled
-  from chunked columns; table schemas are synthesized into `create table` DDL). It never deletes
-  a `.sql` file and never rewrites one that is already in the corpus: a name that already has a
-  file keeps it, and `absorb` says so. The one exception is its own stand-in table (first line
-  `-- built by sql-spider from the column catalog`), which a real definition for the same name
-  replaces. Pulled foreign keys are appended to the owning table's file as `alter table` lines.
-  To take a fresh definition for a name, delete its file first.
+  from chunked columns; table schemas are synthesized into `create table` DDL). What it does
+  with a name that **already has a file** in the corpus:
+  - it never deletes a `.sql` file, and column rows or an empty definition never touch one;
+  - a pulled definition with the **same** text as the file (line endings aside) changes nothing
+    and is not mentioned;
+  - a pulled definition that **differs** is left alone by default: the names are listed with a
+    count, recorded in `_stale.json`, and `absorb` exits 2. `extract` and `round` then report
+    `stale: N definitions differ from what was pulled; rerun absorb with --replace to take them`
+    and exit 2 until that is done, so an out-of-date corpus cannot pass as closed;
+  - with `--replace`, a differing definition replaces the file, `absorb` says how many were
+    replaced, and the stale condition clears for those names. Unchanged files are not rewritten.
+
+  Its own stand-in table (first line `-- built by sql-spider from the column catalog`) is the
+  one file a real definition replaces without the flag. Pulled foreign keys are appended to the
+  owning table's file as `alter table` lines.
 - **viz**: render an extracted `graph.json` to one self-contained interactive HTML file
   (force-directed, draggable, nodes colored by kind, edge relations on hover). See below.
 
@@ -286,6 +297,14 @@ dotnet run -- absorb 'corpus/_next/20240101120000-*.csv' --corpus corpus/
 dotnet run -- round corpus/
 # ...and again, until round prints "frontier is EMPTY"
 ```
+
+**`round` pulls only what is missing.** A name the corpus already defines is never asked for
+again, so a definition that changed in the database since it was pulled is not noticed by
+`round`. To refresh changed definitions, pull them again and absorb with `--replace`:
+`reverse <the seed's SeedRefs csv> stage/` stages the definitions of every object that
+references the seed, on disk or not, and `seed` stages the seed's own. Run those, then
+`absorb <the batch's csv pattern> --corpus corpus/ --replace`. Without `--replace` the same
+absorb is a dry run: it lists what differs and changes nothing.
 
 What gets pulled: the seed; everything that references the seed (views, procedures, functions,
 triggers, and tables holding a foreign key to it), one level out; and then everything any of
@@ -333,6 +352,10 @@ dotnet run -- absorb   stage/*.csv --corpus corpus/
 - **Method-style calls.** `x.value(...)`, `x.query(...)`, `x.nodes(...)`, `x.parse(...)` and the
   `hierarchyid` methods look exactly like schema-qualified function calls, so a function with
   one of those names is skipped.
+- **No command re-pulls everything already defined.** `reverse` re-stages the objects that
+  reference a seed and `seed` re-stages one object; nothing stages a re-pull of every name in
+  the corpus (for example the procedures only reached through other procedures). Refreshing
+  those means seeding or writing the definitions query for them yourself.
 - **Definitions over 800,000 characters are cut.** Module text is pulled in 200 chunks of 4,000
   characters; the count is fixed in `Orchestrator.cs`.
 - **Reading definitions needs permission.** The login running the queries needs

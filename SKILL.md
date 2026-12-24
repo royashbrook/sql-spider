@@ -209,6 +209,18 @@ orphans. The closure audit is the gate; `extract` and the last `round` return a 
 while anything referenced is undefined, a file failed to parse, or the graph is in pieces, so it
 can be wired into CI.
 
+**`round` only pulls what is MISSING. It never re-pulls a definition that changed.** A name with
+a file in `corpus/` is not asked for again. `absorb` treats a name that already has a file like
+this: same text as the pull (line endings aside) is silent; different text is left alone, listed
+with a count, and makes `absorb`, `extract` and `round` exit 2 with
+`stale: N definitions differ from what was pulled; rerun absorb with --replace to take them`;
+`absorb ... --replace` replaces the differing files and says how many. It never deletes a file,
+and column rows or an empty definition never touch an existing one. To refresh changed bodies,
+pull the definitions again (`spider reverse <the seed's SeedRefs csv> stage/` re-stages every
+referencer of the seed, `spider seed <name> stage/` one object) and absorb the batch with
+`--replace`. No command re-stages every name already in the corpus; say so if the user asks for a
+full refresh. Never pass `--replace` unasked: the files may be edited by hand.
+
 What "closed around the seed" covers: the seed, everything that references it one level out (code
 and tables with a foreign key to it), and everything any of those depend on, all the way down. It
 does not cover code that only touches the seed's neighbours; seed again from a neighbour to widen.
@@ -299,7 +311,7 @@ shows the graph, and sql-spider's job is done once it is closed.
 | `seed <root-object> <outdir>` | cold-start pull queries for one root on an empty corpus (SQL Server) |
 | `generate <frontier.json> <outdir>` | pull queries for everything still undefined in a frontier file (SQL Server) |
 | `reverse <referencers.csv> <outdir> [--roots a b]` | pull module defs of objects that reference the roots (one reverse level) |
-| `absorb <csv...> --corpus <dir>` | fold pulled CSVs back into the corpus as `.sql` |
+| `absorb <csv...> --corpus <dir> [--replace]` | fold pulled CSVs back into the corpus as `.sql`; an existing file is replaced only with `--replace` |
 | `viz <graph.json> [out.html]` | render a graph to one standalone interactive HTML file |
 | `round <corpus-dir> [--dialect ...]` | one reviewable spider pass: extract → graph + viz → stage the next queries (or report closure) |
 
