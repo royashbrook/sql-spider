@@ -303,6 +303,26 @@ check "a real body clears it" "$out" "OK: single connected component"
 case "$out" in *"UNRESOLVED"*) fail "and it is no longer listed";; *) ok "and it is no longer listed";; esac
 [ $rc -eq 0 ] && ok "and extract exits 0" || fail "and extract exits 0 (got $rc)"
 
+echo "== an alias does not hide a real table =="
+mkdir -p "$WORK/al1"
+printf 'create table dbo.localtab (id int);\ngo\ncreate procedure dbo.p as begin select * from dbo.localtab as orders; select * from dbo.orders; end\n' > "$WORK/al1/x.sql"
+out=$(RUN extract "$WORK/al1" "$WORK/al1/g.json" "$WORK/al1/f.json" 2>&1); rc=$?
+check "a schema-qualified name is a real read even when an alias has the same name" "$(tr -d ' \n' < "$WORK/al1/f.json")" '"frontier_tables":["orders"]'
+[ $rc -eq 2 ] && ok "and the closure stays open for it" || fail "and the closure stays open for it (got exit $rc)"
+mkdir -p "$WORK/al2"
+printf 'create table dbo.localtab (id int);\ngo\ncreate procedure dbo.p as begin select * from dbo.localtab as items; select * from items; end\n' > "$WORK/al2/x.sql"
+RUN extract "$WORK/al2" "$WORK/al2/g.json" "$WORK/al2/f.json" >/dev/null 2>&1
+check "an alias does not reach into the next statement" "$(tr -d ' \n' < "$WORK/al2/f.json")" '"frontier_tables":["items"]'
+mkdir -p "$WORK/al3"
+printf 'create table dbo.localtab (id int);\ngo\ncreate procedure dbo.p as update a set id = 1 from dbo.localtab a;\n' > "$WORK/al3/x.sql"
+RUN extract "$WORK/al3" "$WORK/al3/g.json" "$WORK/al3/f.json" >/dev/null 2>&1
+check "inside its own statement an alias still resolves to its table" "$(cat "$WORK/al3/g.json")" '"source":"p","target":"localtab","relation":"writes"'
+check "and leaves no phantom table named after the alias" "$(tr -d ' \n' < "$WORK/al3/f.json")" '"frontier_tables":[]'
+mkdir -p "$WORK/al4"
+printf 'create table dbo.localtab (id int);\ngo\ncreate procedure dbo.p as begin with c as (select id from dbo.localtab) select * from c join (select id from dbo.localtab) d on d.id = c.id; end\n' > "$WORK/al4/x.sql"
+out=$(RUN extract "$WORK/al4" "$WORK/al4/g.json" "$WORK/al4/f.json" 2>&1)
+check "a CTE and a derived table are still not tables in their own statement" "$out" "FRONTIER: 0 undefined procs, 0 undefined tables"
+
 echo
 echo "== results: $PASS passed, $FAIL failed =="
 [ $FAIL -eq 0 ] || exit 1
