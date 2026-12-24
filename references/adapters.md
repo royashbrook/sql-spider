@@ -16,13 +16,18 @@ shapes you will see:
 
 - **Module definitions**: `object_name` plus `d00`, `d01`, … `dNN`. Long definitions are pulled in
   `substring` chunks across the `dNN` columns (a driver may cap a single column at ~4000–8000 chars);
-  `absorb` reassembles them in order. If a body is still truncated, re-pull it with more chunks.
+  `absorb` reassembles them in order. The queries ask for 200 chunks of 4,000 characters, so a
+  definition longer than 800,000 characters is cut; the count is a constant in `Orchestrator.cs`.
 - **Table schema**: `table_name`, `column_name`, `data_type`, nullability, ordinal, etc.
 - **Foreign-key edges**: `fk_table`, `fk_column`, `pk_table`, `pk_column`.
 - **Reverse dependencies**: `referencing`, `referenced`.
 
 Any adapter that produces those columns works. Save one CSV per emitted `.sql`, into the same
 directory the queries were written to.
+
+The emitted queries are written for **SQL Server** (`sys.*`, `information_schema`, T-SQL `set`
+statements). The login that runs them needs `VIEW DEFINITION` on the objects being mapped, not
+only `select` on tables: without it, procedure and view text comes back empty or not at all.
 
 ## Pattern A: a connected SQL tool / MCP
 

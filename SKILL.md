@@ -17,7 +17,9 @@ description: >-
 Build a deterministic dependency graph of a SQL database and spider outward from a seed object
 until it is **closed**: one connected component, zero orphans, no phantom edges. The graph engine
 is pure and offline: it parses SQL text into an AST and reads the dependencies straight off the
-tree, so the same input always yields the same graph, with no heuristics and no live connection.
+tree, so the same input always yields the same graph, with no guessing and no live connection.
+(Two narrow exceptions, both deterministic: SQLite triggers are read with a small regex, and a few
+method-style names such as `.value()` are never treated as functions. README, *Known limits*.)
 
 **The thing this skill exists to solve: sql-spider never connects to a database.** It emits
 read-only queries and ingests the CSV results. So *you, the agent, are the database adapter.* You
@@ -39,11 +41,12 @@ Guardrails), or anything that needs the database to be mutated.
 
 ## How it works (the contract)
 
-The engine is dialect-agnostic. The only dialect-specific step is parsing `.sql` into dependency
-*facts* (behind a one-method `IDialectExtractor`). Everything else is dialect-neutral: graph
-assembly, the frontier, the spider loop, the connected-components closure audit, lineage, `viz`.
+The graph engine is dialect-agnostic: parsing `.sql` into dependency *facts* sits behind a
+one-method `IDialectExtractor`, and graph assembly, the frontier, the closure audit, lineage and
+`viz` work on those facts only.
 
-The loop is always the same shape, regardless of dialect or database:
+**The pull queries are SQL Server only.** They read `sys.*` and `information_schema`. Against SQL
+Server the loop is always the same shape:
 
 1. **seed / round** emits read-only `.sql` query files into an output directory.
 2. *You* run those queries against the database (the adapter step) and save each result as a CSV.
@@ -51,6 +54,17 @@ The loop is always the same shape, regardless of dialect or database:
 4. **round** re-extracts, writes a graph + an HTML viz, and stages the next pull queries, or
    reports closure.
 5. Repeat until the frontier is empty and the graph is one connected component.
+
+**SQLite has no loop, and does not need one.** Skip Steps 3 and 4: dump every definition in one
+read-only command and map it in one pass.
+
+```sh
+sqlite3 your.db .schema > corpus/schema.sql
+spider round corpus/ --dialect sqlite      # graph + viz + the closure verdict
+```
+
+For any other database, get its DDL into `corpus/` as `.sql` files some other way; `extract` and
+`round` parse what is there, and `round` will not stage queries the database cannot run.
 
 ## First: install, don't just run (one-time)
 
@@ -69,13 +83,15 @@ own. Treat "use this tool" as including the install.
 
 Same rule for the graphify pairing (Step 6): graphify's install is **two commands**
 (`uv tool install graphifyy` for the binary, then `graphify install --platform <your harness>` to
-register graphify's own skill). Binary-only installs are the most common miss; do both.
+register graphify's own skill). The package name really has two y's; it is the one graphify's own
+readme names. Binary-only installs are the most common miss; do both.
 
 ## Step 0: build once (build-on-first-use)
 
 This skill ships the .NET source, not a binary. The first invocation builds it; later invocations
-reuse the build. Requires the **.NET 10 SDK** (`dotnet --version`; if absent, install it:
-`brew install dotnet` on macOS, the distro package elsewhere, or https://dot.net).
+reuse the build. Requires the **.NET 10 SDK or newer** (`dotnet --version`; if absent, install it:
+`brew install dotnet` on macOS, the distro package elsewhere, or https://dot.net). It is built for
+.NET 10 and runs on a newer runtime when 10 is not the one installed.
 
 Resolve `SKILL_DIR` to the directory containing this file, then define one command:
 
@@ -111,6 +127,11 @@ seeding (full recipes in [references/adapters.md](references/adapters.md)):
 Whatever it is, the contract is identical: emitted `.sql` in, CSV out. Pick one and keep it for the
 whole run.
 
+The login behind the adapter needs more than `select` on tables: reading procedure and view text
+needs `VIEW DEFINITION` on those objects (or a role that implies it). Without it the definition
+queries return nothing or empty text. `absorb` names any definition that came back empty; if you
+see that, stop and ask for the permission rather than looping.
+
 ## Step 2: set up a working directory
 
 Work outside the skill directory so the skill repo stays clean. In the user's project (or any
@@ -131,13 +152,18 @@ Pick a root the user cares about, a central table or proc. Cold-start from it:
 spider seed Orders stage/           # writes read-only pull queries into stage/
 ```
 
-`seed` emits the queries to pull the root's own definition, its schema (if a table), and everything
-that references it. Run those through your adapter (Step 1), save each result as a CSV in `stage/`,
-then fold them in:
+`seed` emits four queries: the root's own definition (if it is a view, proc, function or trigger),
+its columns and its foreign keys in both directions (if it is a table), and the names of everything
+that references it. `Orders`, `dbo.Orders` and `[dbo].[Orders]` are the same root. Run all four
+through your adapter (Step 1), save each result as a CSV in `stage/`, then fold them in:
 
 ```sh
 spider absorb stage/*.csv --corpus corpus/
 ```
+
+Some of the four come back with no rows (a table has no module definition; a proc has no columns).
+That is expected. `absorb` remembers the referencers and the tables that hold a key to the root,
+and the first round pulls them.
 
 ## Step 4: round to closure (one reviewable round at a time)
 
@@ -155,27 +181,46 @@ spider absorb corpus/_next/*.csv --corpus corpus/
 spider round corpus/      # again
 ```
 
-The frontier shrinks every round. **Default to one round at a time** so a human can open the viz
-and decide whether to keep pulling, especially against production. Keep going until `round`
-reports the frontier is empty.
+`round` and `absorb` print their next step as `sql-spider <command>`; that is this tool, so run it
+as `spider <command>`. `_next/` keeps earlier rounds' queries and CSVs; running them again is
+harmless, or clear the folder between rounds.
+
+Each round pulls what the last one found, so the frontier usually grows before it shrinks.
+**Default to one round at a time** so a human can open the viz and decide whether to keep pulling,
+especially against production. The first round can be large: a central table may have hundreds of
+referencers, and the staged query asks for all of them. Say the count before running it. Keep
+going until `round` reports the frontier is empty.
+
+**Some names never leave the frontier**, because the database has no definition to return for
+them: system procedures (`sp_send_dbmail`), synonyms, dropped objects, encrypted modules. If a
+round stages exactly the names the previous round staged, stop pulling. The graph is as complete
+as it can get; report those names to the user as the unresolved remainder. The audit will still
+say FAIL for them.
 
 ## Step 5: closure
 
 You are done when the frontier is empty **and** the graph is one connected component with zero
-orphans. The closure audit is the gate; `extract` even returns a non-zero exit code while the graph
-is still unclosed, so it can be wired into CI.
+orphans. The closure audit is the gate; `extract` and the last `round` return a non-zero exit code
+while anything referenced is undefined, a file failed to parse, or the graph is in pieces, so it
+can be wired into CI.
+
+What "closed around the seed" covers: the seed, everything that references it one level out (code
+and tables with a foreign key to it), and everything any of those depend on, all the way down. It
+does not cover code that only touches the seed's neighbours; seed again from a neighbour to widen.
 
 One scope note: node identity is database-scoped bare names (schema prefixes are dropped), so one
-spider run maps ONE database. If the user's question spans schemas or databases, run the loop once
-per scope, use the boundary edges of the first closed graph (references that point outside it) as
-the seeds for the next scan, then merge the resulting `graph.json` files on node id
-(`graphify merge-graphs`, or a small json union). You can drive that whole sequence yourself; it
-needs no new tooling.
+spider run maps ONE database. A table in another database (`otherdb.dbo.orders`) appears as a node
+of kind `external` and is never pulled. If the user's question spans databases, run the loop once
+per database, use the `external` nodes of the first graph as the seeds for the next scan, then
+merge the resulting `graph.json` files on node id (`graphify merge-graphs`, or a small json union).
+You can drive that whole sequence yourself; it needs no new tooling.
 
-Not every object closes by edges, and that is fine: a genuinely standalone object (an app-only
-function, a version/archive table referenced only from outside the database) is reported **with a
-reason**, not as an error. The honest invariant is "zero orphans *from extraction misses*": when a
-node is isolated, the audit tells you whether it is a real gap to pull or a true standalone.
+Not every object closes by edges. A genuinely standalone object (an app-only function, a
+version/archive table referenced only from outside the database) has nothing to connect it, and
+the audit cannot tell that apart from a gap: it lists the isolated names, says FAIL and exits
+non-zero either way. Telling them apart is your job. Look at each listed name: if the database
+truly has nothing that reads it, report it to the user as standalone, with that reason, and treat
+the audit's FAIL as explained rather than as work left to do.
 
 ## Step 6: view it, and (optional) hand off to graphify
 
@@ -235,17 +280,19 @@ shows the graph, and sql-spider's job is done once it is closed.
   reviewable round at a time, or hand the staged queries to the user / a DBA to run in batches.
   Auto-looping (`round` until closed) is only appropriate when the adapter can safely run unattended
   and the database owner is fine with it.
-- **The graph is the safer artifact than the bodies.** The dependency graph (object names + edges)
-  is the durable output. The pulled proc *bodies* in `corpus/` are the target organization's
-  internal logic. Treat that corpus as private; publish the graph, not the bodies.
+- **Both outputs are private by default.** The pulled *bodies* in `corpus/` are the target
+  organization's internal logic. The graph is smaller but not harmless: `graph.json` and
+  `graph.html` carry every table, view and procedure name and the shared column names. Keep both
+  where the database owner keeps their own schema, and share either one only when the owner says
+  so. If something must be shared, the graph gives away less than the bodies.
 
 ## Subcommands
 
 | command | what it does |
 |---|---|
 | `extract <corpus-dir> [graph.json] [frontier.json] [--dialect tsql\|sqlite] [--graphify[=out.json]] [--graphify-standard]` | parse `*.sql` into a dependency graph + frontier + audits; `--graphify` also writes a graphify-format graph (`--graphify-standard` uses graphify's blessed relation vocab) |
-| `seed <root-object> <outdir>` | cold-start pull queries for one root on an empty corpus |
-| `generate <frontier.json> <outdir>` | forward-pull queries for the current frontier |
+| `seed <root-object> <outdir>` | cold-start pull queries for one root on an empty corpus (SQL Server) |
+| `generate <frontier.json> <outdir>` | pull queries for everything still undefined in a frontier file (SQL Server) |
 | `reverse <referencers.csv> <outdir> [--roots a b]` | pull module defs of objects that reference the roots (one reverse level) |
 | `absorb <csv...> --corpus <dir>` | fold pulled CSVs back into the corpus as `.sql` |
 | `viz <graph.json> [out.html]` | render a graph to one standalone interactive HTML file |

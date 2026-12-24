@@ -67,27 +67,36 @@ It does two things:
    of self-audits. A single `.sql` file may define many objects (a full schema/install script,
    a migration); each defined object becomes its own node with its own correctly-scoped edges.
 2. **spider**: seed one object, emit the read-only queries needed to pull its definition,
-   schema, and referencers; you run those against your database and feed the results back. Each
-   pass shrinks the frontier. You are done when the frontier is empty **and** the graph is a
-   single connected component.
+   schema, foreign keys, and referencers; you run those against your database and feed the
+   results back. Each pass pulls what the last one found. You are done when nothing referenced
+   is left undefined **and** the graph is a single connected component. The pull queries read
+   SQL Server's catalog; see [Dialects](#dialects) for what that means for SQLite.
 
 ## The success condition
 
 > Seed an object, iterate read-only pulls until the graph is **closed**: one connected
 > component, **zero orphans**, no phantom edges.
 
-The connected-components audit is the gate. `extract` returns a non-zero exit code while the
-graph is unclosed (more than one component, or any degree-0 node), so you can wire it into a
-build or CI step. When it prints `OK: single connected component, no orphans` you have a
-complete, self-consistent dependency closure around your seed.
+The closure audit is the gate. `extract` returns a non-zero exit code while the graph is unclosed:
+anything referenced is still undefined, a file did not parse, there is more than one component,
+or any node has no edges. So you can wire it into a build or CI step. When it prints
+`OK: single connected component, no orphans` you have a complete, self-consistent dependency
+closure around your seed, within the [known limits](#known-limits).
 
 ## Dialects
 
-The headline design: **sql-spider is a dialect-agnostic dependency-graph engine.** Everything is
-dialect-**neutral**: graph assembly, the frontier, the spider loop (seed/generate/reverse/absorb),
-the connected-components closure audit, lineage roll-up, and `viz`. It works
-on dependency *facts*, never on SQL text. The only dialect-specific step is turning `.sql` into
-those facts, which lives behind one small interface:
+The headline design: **sql-spider is a dialect-agnostic dependency-graph engine.** Graph assembly,
+the frontier, the connected-components closure audit, lineage roll-up, and `viz` are all
+dialect-**neutral**: they work on dependency *facts*, never on SQL text. Turning `.sql` into those
+facts is dialect-specific and lives behind one small interface (below).
+
+One more part is tied to a database: **the pull queries** that `seed`, `generate`, `reverse` and
+`round` emit read SQL Server's catalog views (`sys.*`, `information_schema`), so the pull loop
+runs against SQL Server only. SQLite does not need it: `sqlite3 your.db .schema > corpus/schema.sql`
+dumps every definition at once, and `round corpus/ --dialect sqlite` (or `extract`) maps it in one
+pass.
+
+The parser interface:
 
 ```csharp
 interface IDialectExtractor
@@ -212,20 +221,23 @@ by ring (`7 tables → 6 tables + 1 function → 0`) until it closes:
 bash examples/adventureworks/demo.sh
 ```
 
-See `examples/adventureworks/README.md` for the prose walk-through, including how genuinely
-standalone objects are reported with a reason rather than as an error.
+See `examples/adventureworks/README.md` for the prose walk-through, including what the audit
+does with objects that are genuinely standalone (it lists them; deciding they are fine is yours).
 
 ## Subcommands
 
-Invoke any subcommand with `dotnet run -- <subcommand> [args]`, no separate binary to run, `dotnet run`
-compiles if needed then runs. (For a standalone `sql-spider` command, `dotnet publish -c Release` or
-`dotnet tool install`.)
+Invoke any subcommand with `dotnet run -- <subcommand> [args]` from the repo root, no separate
+binary to run, `dotnet run` compiles if needed then runs. From any other folder, add
+`--project <path to this repo>` before the `--`. For a standalone `sql-spider` executable,
+`dotnet publish -c Release`. The tool's own messages call the command `sql-spider`: read that as
+however you invoke it.
 
 ```
-dotnet run -- extract  <corpus-dir> [graph.json] [frontier.json] [--dialect tsql|sqlite] [--graphify[=out.json]]
+dotnet run -- extract  <corpus-dir> [graph.json] [frontier.json] [--dialect tsql|sqlite] [--graphify[=out.json]] [--graphify-standard]
 dotnet run -- seed     <root-object> <outdir>
+dotnet run -- round    <corpus-dir> [--dialect tsql|sqlite]
 dotnet run -- generate <frontier.json> <outdir>
-dotnet run -- reverse  <referencers.csv> <outdir> [--roots a b ...]
+dotnet run -- reverse  <referencers.csv> <outdir> [--roots a b ...] [--max n]
 dotnet run -- absorb   <csv> [csv ...] --corpus <dir>
 dotnet run -- viz      <graph.json> [out.html]
 ```
@@ -233,31 +245,92 @@ dotnet run -- viz      <graph.json> [out.html]
 - **extract**: parse `*.sql` in `<corpus-dir>` into `graph.json` + `frontier.json` + audits.
   `--dialect` selects the parser (`tsql` default, or `sqlite`); see [Dialects](#dialects).
 - **seed**: cold start from a single root on an empty corpus: emit the pull queries for the
-  root's own definition, its schema (if a table), and everything that references it.
-- **generate**: emit forward-pull queries for the current frontier (undefined procs/tables).
+  root's own definition, its schema and foreign keys (if a table), and the names of everything
+  that references it. `Orders`, `dbo.Orders` and `[dbo].[Orders]` all mean the same root.
+- **round**: the loop driver. Re-extract the corpus, write `graph.json` and a `graph.html` to
+  review, and stage the next pull queries in `<corpus-dir>/_next/`, or report closure.
+- **generate**: the pull step of `round` on its own: emit queries for everything in a
+  `frontier.json` that is still undefined.
 - **reverse**: from a referencers CSV, pull the module definitions of objects that reference
-  the given roots (one level of reverse dependency).
+  the given roots (one level of reverse dependency). `--max n` takes only the first `n`.
 - **absorb**: fold pulled CSVs back into the corpus as `.sql` (module defs are reassembled
   from chunked columns; table schemas are synthesized into `create table` DDL).
 - **viz**: render an extracted `graph.json` to one self-contained interactive HTML file
   (force-directed, draggable, nodes colored by kind, edge relations on hover). See below.
 
-## The loop (one pass)
+## The loop
+
+Against SQL Server, from an empty folder, starting at one object:
+
+```sh
+dotnet run -- seed Orders stage/
+# run each stage/*.sql against your database, save each result as a CSV next to it
+dotnet run -- absorb stage/*.csv --corpus corpus/
+
+dotnet run -- round corpus/
+# run each corpus/_next/*.sql against your database, save each result as a CSV next to it
+dotnet run -- absorb corpus/_next/*.csv --corpus corpus/
+dotnet run -- round corpus/
+# ...and again, until round prints "frontier is EMPTY"
+```
+
+What gets pulled: the seed; everything that references the seed (views, procedures, functions,
+triggers, and tables holding a foreign key to it), one level out; and then everything any of
+those depend on, all the way down. An object that references something *other* than the seed is
+not pulled just because it exists. To widen the map, seed again from another object into the
+same corpus.
+
+`_next/` keeps the queries and CSVs of earlier rounds. Re-running or re-absorbing them is
+harmless, just slower; clear the folder between rounds if you prefer.
+
+The same loop by hand, one pass (this is what `round` composes):
 
 ```sh
 dotnet run -- extract  corpus/ graph.json frontier.json
 dotnet run -- generate frontier.json stage/
 # run each emitted query against your database, save results as CSV into stage/
 dotnet run -- absorb   stage/*.csv --corpus corpus/
-# repeat: the frontier shrinks each pass, done when it is empty and the graph is one component
+# repeat until the frontier is empty and the graph is one component
 ```
+
+## Known limits
+
+- **Dynamic SQL is not followed.** A table named only inside a string passed to `exec` or
+  `sp_executesql` is invisible, both to the parser and to the server's own dependency tracking
+  that finds the seed's referencers.
+- **Some names can never be pulled, and they keep the frontier open.** A call to a system
+  procedure (`sp_send_dbmail`), a synonym, or an object that has been dropped is referenced but
+  has no definition to fetch, so it stays on the frontier and the audit keeps failing. When a
+  round stages the same names as the round before, you are done pulling: what is left is that
+  list. There is no ignore switch yet.
+- **Standalone objects fail the audit too.** A table nothing reads has no edges; the audit lists
+  it and exits non-zero. It does not know whether that is a gap or a fact about your database.
+- **Other databases are boundaries.** `otherdb.dbo.orders` is drawn as a node of kind `external`
+  under that full name and is never pulled. Calls to another database's procedures or functions
+  are still read as local names.
+- **Names are lowercased and matched by bare name.** On a case-sensitive database a mixed-case
+  object will not be found by the pull queries. Two same-named objects in different schemas
+  merge (see [Scope](#scope)).
+- **CTE and alias names.** A table read under its bare name, inside a CTE or derived table of
+  the *same* name (`with orders as (select * from orders)`), is taken for the CTE and dropped.
+  Schema-qualify it (`dbo.orders`) and it is kept.
+- **Method-style calls.** `x.value(...)`, `x.query(...)`, `x.nodes(...)`, `x.parse(...)` and the
+  `hierarchyid` methods look exactly like schema-qualified function calls, so a function with
+  one of those names is skipped.
+- **Definitions over 800,000 characters are cut.** Module text is pulled in 200 chunks of 4,000
+  characters; the count is fixed in `Orchestrator.cs`.
+- **Reading definitions needs permission.** The login running the queries needs
+  `VIEW DEFINITION` (or membership that implies it) on the objects. Without it definitions come
+  back empty or not at all; `absorb` names the empty ones.
+- **SQLite views and triggers are read more loosely.** Triggers go through a small regex, and a
+  view's read of a table inside a derived table (`from (select ... from t) q`) is missed.
 
 ## Bring-your-own-adapter
 
 sql-spider **never opens a database connection.** It is a pure
 emit-queries / ingest-CSVs tool, which keeps it driver-agnostic and safe to run anywhere:
 
-- `generate` / `seed` / `reverse` write **read-only** `.sql` query files (each carries a
+- `seed` / `round` / `generate` / `reverse` write **read-only** `.sql` query files for SQL Server (each carries a
   no-lock, deadlock-victim, `set nocount on` safety preamble) into an output directory.
 - You run those queries against your database with whatever adapter you like and save each
   result as a CSV.
@@ -309,7 +382,7 @@ want one uniform vocabulary. If you don't use graphify, ignore the flag.
 graphify is installed separately, and **it is two commands, not one**:
 
 ```sh
-uv tool install graphifyy            # the graphify binary
+uv tool install graphifyy            # the graphify binary (two y's: that is its real package name)
 graphify install --platform claude   # registers graphify's own skill with your agent
 ```
 
@@ -354,8 +427,8 @@ you want inside one database. The flip side: two same-named objects in *differen
 (`sales.orders` vs `archive.orders`) merge into one node. We kept it that way because the spider's
 unit of work is one database reached through one adapter, and single-name identity keeps every
 join (frontier, absorb, reverse) simple and predictable. If your map genuinely spans schemas or
-databases, run the loop once per scope and combine afterward: the boundary edges of one closed
-graph (references that leave the scope) are the *seeds* for the next scan, and the resulting
+databases, run the loop once per scope and combine afterward: the `external` nodes of one closed
+graph (references to another database) are the *seeds* for the next scan, and the resulting
 `graph.json` files merge on node id (`graphify merge-graphs a.json b.json` does exactly this, or
 a few lines of json union). Not turnkey, but the bones are all here, and an agent driving the
 skill can do it without new tooling.
@@ -421,7 +494,7 @@ By the time I created this for use with graphify on something else, I had alread
 
 ## Requirements
 
-- .NET 10 SDK
+- .NET 10 SDK or newer (built for .NET 10; runs on a newer runtime when 10 is not installed)
 - `Microsoft.SqlServer.TransactSql.ScriptDom` (T-SQL parser) and `SqlParserCS` (generic /
   SQLite parser), both restored automatically by `dotnet build`.
 
