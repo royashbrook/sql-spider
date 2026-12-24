@@ -235,6 +235,23 @@ check "another database's table is drawn under its full name" "$graph" '"source"
 case "$graph" in *'"source":"p","target":"orders"'*) fail "no false edge to the local table of the same name";; *) ok "no false edge to the local table of the same name";; esac
 check "neither it nor sys.objects lands on the frontier" "$(tr -d ' \n' < "$WORK/xdb/f.json")" '"frontier_procs":[],"frontier_tables":[]'
 
+echo "== sqlite: a schema dump closes with no pull =="
+mkdir -p "$WORK/sq"
+cat > "$WORK/sq/schema.sql" <<'SQL'
+CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE products (id INTEGER PRIMARY KEY, title TEXT);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers(id), total REAL);
+CREATE TABLE order_items (id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id), product_id INTEGER REFERENCES products(id), qty INTEGER);
+CREATE TABLE audit_log (id INTEGER PRIMARY KEY, what TEXT);
+CREATE VIEW v_order_totals AS WITH x AS (SELECT order_id, sum(qty) q FROM order_items GROUP BY order_id) SELECT o.id, x.q FROM orders o JOIN x ON x.order_id = o.id
+/* v_order_totals(id,q) */;
+CREATE TRIGGER trg_orders_ins AFTER INSERT ON orders BEGIN INSERT INTO audit_log (what) VALUES ('order'); END;
+SQL
+out=$(RUN round "$WORK/sq" --dialect sqlite 2>&1); rc=$?
+check "a CTE in a view is not a phantom table (7 nodes, 7 edges)" "$out" "nodes:7 edges:7"
+check "the dump closes" "$out" "OK: single connected component"
+[ $rc -eq 0 ] && ok "round on the dump exits 0" || fail "round on the dump exits 0 (got $rc)"
+
 echo
 echo "== results: $PASS passed, $FAIL failed =="
 [ $FAIL -eq 0 ] || exit 1
