@@ -267,6 +267,17 @@ out=$(RUN extract "$WORK/st2" 2>&1); rc=$?
 check "a cut-off _fk_edges.json is an error that names the file" "$out" "_fk_edges.json"
 [ $rc -eq 1 ] && ok "extract exits 1 on it too" || fail "extract exits 1 on it too (got $rc)"
 
+echo "== a pull that returns only foreign keys =="
+mkdir -p "$WORK/fko/corpus"
+printf 'create table [kid] (\n      [id] int not null\n    , [hub_id] int\n)\n' > "$WORK/fko/corpus/kid.sql"
+printf 'create table [hub] (\n      [id] int not null\n)\n' > "$WORK/fko/corpus/hub.sql"
+printf 'fk_table,fk_column,pk_table,pk_column\nkid,hub_id,hub,id\n' > "$WORK/fko/fk.csv"
+out=$(RUN absorb "$WORK/fko/fk.csv" --corpus "$WORK/fko/corpus" 2>&1); rc=$?
+[ $rc -eq 0 ] && ok "absorbing only foreign keys is a success" || fail "absorbing only foreign keys is a success (got exit $rc)"
+check "and says what it did" "$out" "1 foreign keys added"
+case "$out" in *"nothing absorbed"*) fail "and does not say nothing was absorbed";; *) ok "and does not say nothing was absorbed";; esac
+check "the key is in the table's DDL" "$(cat "$WORK/fko/corpus/kid.sql")" "add foreign key ([hub_id]) references [hub]"
+
 echo
 echo "== results: $PASS passed, $FAIL failed =="
 [ $FAIL -eq 0 ] || exit 1

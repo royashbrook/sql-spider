@@ -322,7 +322,7 @@ public static class Orchestrator
             else expanded.Add(path);
         }
 
-        int wrote = 0;
+        int wrote = 0, noted = 0;   // noted = rows recorded for a later round (parked keys, referencers)
         foreach (var path in expanded)
         {
             if (!File.Exists(path)) { Console.WriteLine($"  {path}: not found"); continue; }
@@ -400,6 +400,7 @@ public static class Orchestrator
             else if (hdr.Contains("fk_table"))                                     // fk edges -> park, then materialize as DDL
             {
                 foreach (var r in rows) fkParked.Add(r);
+                noted += rows.Count;
                 Console.WriteLine($"  {path}: collected {rows.Count} fk edges (materialized as alter-table DDL below)");
             }
             else if (hdr.Contains("referencing"))                                  // reverse roots -> proc list to pull next
@@ -408,15 +409,17 @@ public static class Orchestrator
                 foreach (var n in LoadReferencers(corpus)) names.Add(n);   // a second seed adds to the list, it does not replace it
                 File.WriteAllText(ReferencersPath(corpus), JsonSerializer.Serialize(names, new JsonSerializerOptions { WriteIndented = true }));
                 Console.WriteLine($"  {path}: {names.Count} root referencers (-> _referencers.json; the next round pulls the ones the corpus does not have)");
+                noted += names.Count;
             }
             else
             {
                 Console.WriteLine($"  {path}: UNRECOGNIZED header [{string.Join(", ", hdr.OrderBy(x => x))}]");
             }
         }
-        MaterializeFks(corpus, fkParked);
-        Console.WriteLine($"absorbed -> {wrote} new .sql files in {corpus}");
-        if (wrote == 0) { Console.Error.WriteLine("absorb: nothing absorbed -- check the CSV paths/contents"); return 1; }
+        int fks = MaterializeFks(corpus, fkParked);
+        Console.WriteLine($"absorbed -> {wrote} new .sql files in {corpus}, {fks} foreign keys added to tables already there");
+        // a pull that brings back only foreign keys, or only names to pull next, did its job.
+        if (wrote == 0 && fks == 0 && noted == 0) { Console.Error.WriteLine("absorb: nothing absorbed -- check the CSV paths/contents"); return 1; }
         return 0;
     }
 
@@ -434,7 +437,7 @@ public static class Orchestrator
         catch (JsonException e) { throw BadState(p, e); }
     }
 
-    static void MaterializeFks(string corpus, List<Dictionary<string, string>> parked)
+    static int MaterializeFks(string corpus, List<Dictionary<string, string>> parked)
     {
         var still = new List<Dictionary<string, string>>();
         int made = 0;
@@ -459,6 +462,7 @@ public static class Orchestrator
             Console.WriteLine($"  {still.Count} fk edges parked (owning tables not in the corpus yet -> {Path.GetFileName(park)})");
         }
         else if (File.Exists(park)) File.Delete(park);
+        return made;
     }
 
     static int Ord(Dictionary<string, string> r) => int.TryParse(r.GetValueOrDefault("ordinal"), out var n) ? n : 0;
