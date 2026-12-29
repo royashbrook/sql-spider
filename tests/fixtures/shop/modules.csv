@@ -1,0 +1,7 @@
+object_name,object_type,d00
+v_order_totals,VIEW,"create view dbo.v_order_totals as select o.id, sum(i.qty) as qty from dbo.orders o join dbo.order_items i on i.order_id = o.id group by o.id"
+trg_orders_ins,SQL_TRIGGER,"create trigger dbo.trg_orders_ins on dbo.orders after insert as insert into dbo.audit_log (what) select 'order ' + cast(o.id as varchar(20)) from inserted i join dbo.orders o on o.id = i.id"
+usp_ship_order,SQL_STORED_PROCEDURE,"create procedure dbo.usp_ship_order @id int as begin update dbo.orders set total = total where id = @id; select name from dbo.v_customer_names; exec dbo.usp_log 'shipped'; end"
+usp_log,SQL_STORED_PROCEDURE,"create procedure dbo.usp_log @what varchar(50) as insert into dbo.audit_log (what) values (@what)"
+v_customer_names,VIEW,"create view dbo.v_customer_names as select c.id, c.name from dbo.customers c"
+usp_restock,SQL_STORED_PROCEDURE,"create procedure dbo.usp_restock as select p.id from dbo.products p join dbo.warehouses w on w.id = p.id"

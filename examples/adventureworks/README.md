@@ -49,7 +49,8 @@ To get that DDL, `generate` emits the read-only pull queries for the current fro
 dotnet run -- generate step1-frontier.json stage/
 ```
 
-It writes a `*-TableSchema.sql` / `*-FkEdges.sql` query file carrying a no-lock, deadlock-victim
+It writes `*-ProcDefs.sql`, `*-TableSchema.sql` and `*-FkEdges.sql` query files (a name on the
+frontier may turn out to be a view, so each is asked for both ways), each carrying a no-lock, deadlock-victim
 safety preamble, and prints the generic *"run each query against your database, save the result
 as CSV, then `absorb` it back"* instruction. **sql-spider never connects to a database itself**.
 You run those queries with whatever adapter you like and feed the CSVs back. (The demo doesn't
@@ -87,16 +88,16 @@ spider is **done**. Frontier `7 tables → 6 tables + 1 function → 0` across t
 
 ## The two things the tool reports each pass
 
-At every pass the audit distinguishes two very different kinds of "not closed":
+At every pass there are two very different kinds of "not closed":
 
 1. **The FRONTIER**, objects *referenced but not yet defined*. These are not errors; they
    are the **work queue**. `generate` turns them into the exact read-only queries you'd run
    to pull their definitions. The loop ends when this list is empty.
 
 2. **Genuinely-standalone objects**, objects *referenced nowhere*. These show up as their
-   own tiny component (or a degree-0 node) and are reported **with the reason**, not as a
-   failure to fix. On the full AdventureWorks script (all 123 objects, not this slice) the
-   residual is real and honest:
+   own tiny component (or a degree-0 node). The audit lists them by name, says FAIL and exits
+   non-zero: it cannot know why an object is alone, so the reason is yours to supply. On the
+   full AdventureWorks script (all 123 objects, not this slice) the residual is real and honest:
 
    - the `ufnGet*StatusText` scalar functions (`ufnGetDocumentStatusText`,
      `ufnGetPurchaseOrderStatusText`, `ufnGetSalesOrderStatusText`), **app-only** lookups
@@ -107,9 +108,10 @@ At every pass the audit distinguishes two very different kinds of "not closed":
    - a view or two with the same shape.
 
    The full script lands at roughly seven components with about six of these standalone
-   objects. They are **not bugs**; they are genuinely disconnected in the SQL, and the tool
-   names them and says why rather than pretending the graph failed.
+   objects. They are **not bugs**; they are genuinely disconnected in the SQL. The tool names
+   them; the reasons above came from reading each one.
 
-**Closure = the frontier is empty.** A standalone residual that the tool can explain is a
-finding, not a failure. This slice closes completely because every object in it is reachable
-through declared foreign keys from the seed.
+**Closure = the frontier is empty and the graph is one component with no isolated nodes.** A
+standalone residual keeps the audit at FAIL even when every name in it is accounted for; that is
+a finding about the database, not work left to do. This slice closes completely because every
+object in it is reachable through declared foreign keys from the seed.

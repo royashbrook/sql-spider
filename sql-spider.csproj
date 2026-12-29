@@ -8,6 +8,9 @@
     <AssemblyName>sql-spider</AssemblyName>
     <RootNamespace>SqlSpider</RootNamespace>
     <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- built for .NET 10, but run on a newer runtime when 10 is not installed. a package manager
+         that only carries the latest SDK (Homebrew) could build this and then refuse to start it. -->
+    <RollForward>Major</RollForward>
     <!-- compile ONLY this CLI file; the library sources under src/ come in purely as
          referenced ASSEMBLIES, never recompiled into the exe (keeps the split honest). -->
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>

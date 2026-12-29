@@ -82,7 +82,10 @@ public sealed class GenericSqlExtractor : IDialectExtractor
                 if (Regex.IsMatch(text, @"^\s*create\s+(temp(orary)?\s+)?trigger", RegexOptions.IgnoreCase))
                     triggerChunks.Add(text);     // library can't parse SQLite triggers -> regex fallback
                 else
+                {
                     result.ParseFail++;          // genuinely unparseable statement
+                    result.ParseFailFiles.Add(ff.File);
+                }
             }
         }
         return ok;
@@ -122,8 +125,11 @@ public sealed class GenericSqlExtractor : IDialectExtractor
                 var c = new Container { Name = name, Kind = "view", Defined = true };
                 // every table the view's query reads = a `references` edge
                 var rels = new RelationCollector();
+                rels.PreVisitQuery(cv.Query);          // the walk below starts INSIDE the top query, so read its own WITH here
                 ((IElement)cv.Query).Visit(rels);
-                foreach (var t in rels.Tables) if (t != name) c.Reads.Add(t);
+                // a CTE name is a subquery, not an object: `with x as (...) select * from x` used to
+                // put a phantom table x on the frontier, which no pull could ever define.
+                foreach (var t in rels.Tables) if (t != name && !rels.Ctes.Contains(t)) c.Reads.Add(t);
                 ff.Containers.Add(c);
                 break;
             }
@@ -220,6 +226,13 @@ public sealed class GenericSqlExtractor : IDialectExtractor
 sealed class RelationCollector : Visitor
 {
     public List<string> Tables = new();
+    public HashSet<string> Ctes = new();
+    public override ControlFlow PreVisitQuery(Query query)
+    {
+        if (query.With != null)
+            foreach (var cte in query.With.CteTables) Ctes.Add(cte.Alias.Name.Value.ToLowerInvariant());
+        return ControlFlow.Continue;
+    }
     public override ControlFlow PreVisitRelation(ObjectName relation)
     {
         Tables.Add(relation.Values[^1].Value.ToLowerInvariant());

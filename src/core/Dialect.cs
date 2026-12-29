@@ -47,6 +47,7 @@ public sealed class Container
     public List<string> Writes = new();      // tables this container writes
     public List<string> Calls  = new();      // procs this container executes
     public List<string> Funcs  = new();      // user functions this container calls
+    public List<string> External = new();    // objects in ANOTHER database this container references, by full name
 }
 
 // the corpus-level result. per-file facts plus the two cross-file sets the neutral
@@ -58,6 +59,7 @@ public sealed class CorpusFacts
     public HashSet<string> RealTables = new();   // names we have CREATE TABLE DDL for
     public HashSet<string> CteNames   = new();   // named CTEs (legit subquery sources)
     public int ParseFail;                        // files still erroring after any dialect fallback
+    public List<string> ParseFailFiles = new();  // which files those were, so the verdict can name them
 }
 
 // the dialect seam. given the corpus's *.sql files (already discovered + ordered by

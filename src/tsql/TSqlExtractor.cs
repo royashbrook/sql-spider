@@ -50,7 +50,7 @@ public sealed class TSqlExtractor : IDialectExtractor
                 var f80 = new TSql80Parser(false).Parse(new StringReader(sql), out var e80);
                 if (e80.Count < errs.Count) { frag = f80; errs = e80; }
             }
-            if (errs.Count > 0) result.ParseFail++;
+            if (errs.Count > 0) { result.ParseFail++; result.ParseFailFiles.Add(fname); }
             if (frag == null) { result.Files.Add(ff); continue; }
 
             // A single .sql file can define MANY objects (a schema install script, a migration, etc).
@@ -85,6 +85,7 @@ public sealed class TSqlExtractor : IDialectExtractor
                 c.Writes.AddRange(v.Writes);
                 c.Calls.AddRange(v.Calls);
                 c.Funcs.AddRange(v.Funcs);
+                c.External.AddRange(v.External);
                 ff.Containers.Add(c);
 
                 var cv = new ColumnVisitor(); node.Accept(cv);
@@ -155,26 +156,58 @@ class DepVisitor : TSqlFragmentVisitor
     // the ALIAS (update a ... from realtable a) -> resolve to base via the alias map.
     public HashSet<string> Calls = new();
     public HashSet<string> Funcs = new();               // user-defined function calls (scalar in expressions + TVF in FROM)
-    readonly HashSet<string> drop = new();              // cte names + derived-table aliases
-    readonly Dictionary<string, string> alias = new();  // alias -> base table
-    readonly List<string> rawReads = new(), rawWrites = new();
+    // a CTE name, a derived-table alias and a table alias each mean something only inside the
+    // statement that declares them, and only for an UNQUALIFIED use of the name. a schema-qualified
+    // name (dbo.orders) is always the real object. kept global and unconditional, these used to hide
+    // real reads: `with orders as (select * from dbo.orders)` dropped the table with the CTE, and
+    // `from dbo.localtab as orders` rewrote a later `from dbo.orders` into a read of localtab.
+    readonly List<(int start, int end)> spans = new();                    // the DML statements = the scopes
+    readonly List<(string name, int at)> dropAt = new();                  // cte names + derived-table aliases
+    readonly List<(string alias, string table, int at)> aliasAt = new();  // alias -> base table
+    void Span(TSqlFragment n) => spans.Add((n.StartOffset, n.StartOffset + n.FragmentLength));
+    int Scope(int at)
+    {
+        int best = -1;
+        for (int i = 0; i < spans.Count; i++)
+            if (spans[i].start <= at && at < spans[i].end && (best < 0 || spans[i].end - spans[i].start < spans[best].end - spans[best].start)) best = i;
+        return best;
+    }
+    // a name with a database part (archive_db.dbo.orders) lives in ANOTHER database. it is kept under
+    // its full name as an external node: drawing it as the local `orders` made a false local edge.
+    public HashSet<string> External = new();
+    string? Ext(SchemaObjectName? s)
+    {
+        if (s?.DatabaseIdentifier == null) return null;
+        var full = string.Join(".", s.Identifiers.Select(i => i.Value)).ToLowerInvariant();
+        External.Add(full);
+        return full;
+    }
+    readonly List<(string name, bool qualified, int at)> rawReads = new(), rawWrites = new();
     readonly string self;
     public DepVisitor(string s) { self = s; }
     static string? L(SchemaObjectName? s) => s == null ? null : (s.BaseIdentifier?.Value ?? s.Identifiers[s.Identifiers.Count - 1].Value)?.ToLowerInvariant();
-    public override void Visit(CommonTableExpression n) { if (n.ExpressionName != null) drop.Add(n.ExpressionName.Value.ToLowerInvariant()); }
-    public override void Visit(QueryDerivedTable n)     { if (n.Alias != null) drop.Add(n.Alias.Value.ToLowerInvariant()); }
-    public override void Visit(NamedTableReference n)   { var t = L(n.SchemaObject); if (t == null) return; if (n.Alias != null) alias[n.Alias.Value.ToLowerInvariant()] = t; rawReads.Add(t); }
-    public override void Visit(InsertStatement n) { T(n.InsertSpecification?.Target); }
-    public override void Visit(UpdateStatement n) { T(n.UpdateSpecification?.Target); }
-    public override void Visit(DeleteStatement n) { T(n.DeleteSpecification?.Target); }
-    public override void Visit(MergeStatement n)  { T(n.MergeSpecification?.Target); }
+    public override void Visit(CommonTableExpression n) { if (n.ExpressionName != null) dropAt.Add((n.ExpressionName.Value.ToLowerInvariant(), n.StartOffset)); }
+    public override void Visit(QueryDerivedTable n)     { if (n.Alias != null) dropAt.Add((n.Alias.Value.ToLowerInvariant(), n.StartOffset)); }
+    public override void Visit(NamedTableReference n)
+    {
+        // sys.objects, information_schema.columns: the server's own catalog, never a user object.
+        // read as a table it sat on the frontier forever, because no pull can return its definition.
+        if (n.SchemaObject?.SchemaIdentifier?.Value.ToLowerInvariant() is "sys" or "information_schema") return;
+        var t = Ext(n.SchemaObject) ?? L(n.SchemaObject); if (t == null) return;
+        if (n.Alias != null) aliasAt.Add((n.Alias.Value.ToLowerInvariant(), t, n.StartOffset));
+        rawReads.Add((t, n.SchemaObject.SchemaIdentifier != null, n.StartOffset));
+    }
+    public override void Visit(InsertStatement n) { Span(n); T(n.InsertSpecification?.Target); }
+    public override void Visit(UpdateStatement n) { Span(n); T(n.UpdateSpecification?.Target); }
+    public override void Visit(DeleteStatement n) { Span(n); T(n.DeleteSpecification?.Target); }
+    public override void Visit(MergeStatement n)  { Span(n); T(n.MergeSpecification?.Target); }
     // `select ... into <tbl>` creates/fills the target; it's a SchemaObjectName, never a
     // NamedTableReference, so the generic table-reference path can't see it.
-    public override void Visit(SelectStatement n) { var t = L(n.Into); if (t != null) rawWrites.Add(t); }
-    public override void Visit(TruncateTableStatement n) { var t = L(n.TableName); if (t != null) rawWrites.Add(t); }
+    public override void Visit(SelectStatement n) { Span(n); var t = L(n.Into); if (t != null) rawWrites.Add((t, true, n.StartOffset)); }
+    public override void Visit(TruncateTableStatement n) { var t = L(n.TableName); if (t != null) rawWrites.Add((t, true, n.StartOffset)); }
     // the table a trigger fires ON lives in TriggerObject (not a table reference); without this
     // edge a trigger never connects to its own host table. matches the sqlite dialect (a read).
-    public override void Visit(TriggerStatementBody n) { var t = L(n.TriggerObject?.Name); if (t != null && t != self) rawReads.Add(t); }
+    public override void Visit(TriggerStatementBody n) { var t = L(n.TriggerObject?.Name); if (t != null && t != self) rawReads.Add((t, true, n.StartOffset)); }
     // visit the SPECIFICATION, not just ExecuteStatement: `insert into #t exec proc ...`
     // (INSERT...EXEC) wraps the execute inside the insert's source, so a statement-level
     // visit never sees the call. ExecuteSpecification lives inside both shapes.
@@ -211,10 +244,25 @@ class DepVisitor : TSqlFragmentVisitor
         var fn = L(n.SchemaObject);
         if (fn != null && fn != self) Funcs.Add(fn);
     }
-    void T(TableReference? tr) { if (tr is NamedTableReference ntr) { var t = L(ntr.SchemaObject); if (t != null) rawWrites.Add(t); } }
-    string Resolve(string t) => alias.TryGetValue(t, out var b) ? b : t;
-    public IEnumerable<string> Reads  => rawReads.Select(Resolve).Where(t => t != self && !drop.Contains(t)).Distinct();
-    public IEnumerable<string> Writes => rawWrites.Select(Resolve).Where(t => t != self && !drop.Contains(t)).Distinct();
+    void T(TableReference? tr) { if (tr is NamedTableReference ntr) { var t = Ext(ntr.SchemaObject) ?? L(ntr.SchemaObject); if (t != null) rawWrites.Add((t, ntr.SchemaObject.SchemaIdentifier != null, ntr.StartOffset)); } }
+    IEnumerable<string> Real(List<(string name, bool qualified, int at)> raw)
+    {
+        var seen = new HashSet<string>();
+        foreach (var (name, qualified, at) in raw)
+        {
+            var t = name;
+            if (!qualified)
+            {
+                int sc = Scope(at);
+                var a = aliasAt.FirstOrDefault(x => x.alias == name && Scope(x.at) == sc);
+                if (a.table != null) t = a.table;                                            // an alias of this statement
+                else if (dropAt.Any(d => d.name == name && Scope(d.at) == sc)) continue;    // a CTE / derived table of this statement
+            }
+            if (t != self && !External.Contains(t) && seen.Add(t)) yield return t;
+        }
+    }
+    public IEnumerable<string> Reads  => Real(rawReads);
+    public IEnumerable<string> Writes => Real(rawWrites);
 }
 
 // declared foreign keys, owner-aware: both `create table` (inline `col .. references T` + table-level
